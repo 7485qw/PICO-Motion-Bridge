@@ -1,0 +1,254 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <winsock2.h>
+#include <windows.h>
+
+#include "openvr_driver.h"
+#include "../src/connection_settings.hpp"
+#include "../src/protocol.hpp"
+
+#include <cassert>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+using namespace vr;
+
+struct Runtime final : IVRDriverContext, IVRProperties, IVRServerDriverHost, IVRDriverLog {
+    std::vector<std::string> serials;
+    std::vector<DriverPose_t> poses;
+
+    void* GetGenericInterface(const char* name, EVRInitError* error) override {
+        if (error) *error = VRInitError_None;
+        if (!std::strcmp(name, IVRProperties_Version)) return static_cast<IVRProperties*>(this);
+        if (!std::strcmp(name, IVRServerDriverHost_Version)) return static_cast<IVRServerDriverHost*>(this);
+        if (!std::strcmp(name, IVRDriverLog_Version)) return static_cast<IVRDriverLog*>(this);
+        // OpenVR checks the presence of the other interfaces at initialization.
+        return this;
+    }
+    DriverHandle_t GetDriverHandle() override { return 1; }
+    void Log(const char*) override {}
+    PropertyContainerHandle_t TrackedDeviceToPropertyContainer(TrackedDeviceIndex_t index) override {
+        return index + 1;
+    }
+    ETrackedPropertyError ReadPropertyBatch(PropertyContainerHandle_t container, PropertyRead_t* batch,
+                                            uint32_t count) override {
+        for (uint32_t i = 0; i < count; ++i) {
+            auto& property = batch[i];
+            property.eError = TrackedProp_UnknownProperty;
+            if (container != 1 || property.prop != Prop_ActualTrackingSystemName_String) continue;
+            constexpr char name[] = "vrlink";
+            property.unTag = k_unStringPropertyTag;
+            property.unRequiredBufferSize = sizeof(name);
+            property.eError = TrackedProp_BufferTooSmall;
+            if (property.unBufferSize >= sizeof(name)) {
+                std::memcpy(property.pvBuffer, name, sizeof(name));
+                property.eError = TrackedProp_Success;
+            }
+        }
+        return TrackedProp_Success;
+    }
+    ETrackedPropertyError WritePropertyBatch(PropertyContainerHandle_t, PropertyWrite_t*,
+                                             uint32_t) override { return TrackedProp_Success; }
+    const char* GetPropErrorNameFromEnum(ETrackedPropertyError) override { return ""; }
+    bool TrackedDeviceAdded(const char* serial, ETrackedDeviceClass deviceClass,
+                            ITrackedDeviceServerDriver* device) override {
+        assert(deviceClass == TrackedDeviceClass_GenericTracker);
+        poses.emplace_back();
+        serials.emplace_back(serial);
+        assert(device->Activate(uint32_t(poses.size())) == VRInitError_None);
+        return true;
+    }
+    void TrackedDevicePoseUpdated(uint32_t index, const DriverPose_t& pose, uint32_t size) override {
+        assert(index && index <= poses.size() && size == sizeof(pose));
+        poses[index - 1] = pose;
+    }
+    void GetRawTrackedDevicePoses(float, TrackedDevicePose_t* result, uint32_t count) override {
+        assert(count == 1);
+        result->bDeviceIsConnected = result->bPoseIsValid = true;
+        result->mDeviceToAbsoluteTracking = {{{1,0,0,1},{0,1,0,1.7f},{0,0,1,0}}};
+    }
+    void VsyncEvent(double) override {}
+    void VendorSpecificEvent(uint32_t, EVREventType, const VREvent_Data_t&, double) override {}
+    bool IsExiting() override { return false; }
+    bool PollNextEvent(VREvent_t*, uint32_t) override { return false; }
+    void RequestRestart(const char*, const char*, const char*, const char*) override {}
+    uint32_t GetFrameTimings(Compositor_FrameTiming*, uint32_t) override { return 0; }
+    void SetDisplayEyeToHead(uint32_t, const HmdMatrix34_t&, const HmdMatrix34_t&) override {}
+    void SetDisplayProjectionRaw(uint32_t, const HmdRect2_t&, const HmdRect2_t&) override {}
+    void SetRecommendedRenderTargetSize(uint32_t, uint32_t, uint32_t) override {}
+};
+
+int wmain(int argc, wchar_t** argv) {
+    assert(argc >= 3 && argc <= 5);
+    const std::wstring mode = argc > 3 ? argv[3] : L"";
+    const bool live = mode == L"--headset";
+    const bool lan = live || mode == L"--lan";
+    assert(!live || argc == 5);
+    assert(SetEnvironmentVariableW(L"LOCALAPPDATA", argv[2]));
+    const auto settings = std::filesystem::path(argv[2]) / L"PicoSteamLink";
+    std::filesystem::create_directories(settings);
+    WSADATA wsa;
+    assert(!WSAStartup(MAKEWORD(2,2), &wsa));
+    auto socketHandle = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    assert(socketHandle != INVALID_SOCKET);
+    sockaddr_in endpoint{};
+    endpoint.sin_family = AF_INET;
+    endpoint.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(!bind(socketHandle, reinterpret_cast<const sockaddr*>(&endpoint), sizeof(endpoint)));
+    int addrLength = sizeof(endpoint);
+    assert(!getsockname(socketHandle, reinterpret_cast<sockaddr*>(&endpoint), &addrLength));
+    closesocket(socketHandle);
+    socketHandle = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    assert(socketHandle != INVALID_SOCKET);
+    u_long nonblocking = 1;
+    assert(!ioctlsocket(socketHandle, FIONBIO, &nonblocking));
+
+    if (live) {
+        const auto port = std::stoul(argv[4]);
+        assert(port && port <= 65535);
+        endpoint.sin_port = htons(static_cast<uint16_t>(port));
+    }
+    const pico::Key legacyKey{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    std::ofstream(settings / L"settings.txt")
+        << ntohs(endpoint.sin_port) << "\n0102030405060708090a0b0c0d0e0f10\n7\n0\n";
+    if (lan) std::ofstream(settings / pico::lanSettingsFile) << ntohs(endpoint.sin_port) << "\n7\n0\n";
+    const auto& key = lan ? pico::lanChecksumSeed : legacyKey;
+    HMODULE library = LoadLibraryW(argv[1]);
+    assert(library);
+    using Factory = void* (*)(const char*, int*);
+    auto factory = reinterpret_cast<Factory>(GetProcAddress(library, "HmdDriverFactory"));
+    assert(factory);
+    Runtime runtime;
+    auto driver = static_cast<IServerTrackedDeviceProvider*>(factory(IServerTrackedDeviceProvider_Version, nullptr));
+    assert(driver && driver->Init(&runtime) == VRInitError_None);
+    driver->RunFrame();
+
+    if (live) {
+        unsigned peakInput = 0, peakOutput = 0;
+        std::string lastState;
+        std::wcout << L"Listening on UDP " << ntohs(endpoint.sin_port) << std::endl;
+        const auto end = GetTickCount64() + 25000;
+        while (GetTickCount64() < end) {
+            driver->RunFrame();
+            std::ifstream status(settings / L"status.txt");
+            std::string state, line;
+            unsigned input = 0, output = 0;
+            if (std::getline(status, state)) {
+                for (int field = 0; field < 5; ++field) std::getline(status, line);
+                if (status >> input >> output && input) {
+                    lastState = state;
+                    peakInput = std::max(peakInput, input);
+                    peakOutput = std::max(peakOutput, output);
+                }
+            }
+            Sleep(8);
+        }
+        std::cout << "Live headset: peak input=" << peakInput << "/s, peak pose output=" << peakOutput
+                  << "/s, last receiving state=" << lastState << ", registered trackers="
+                  << runtime.serials.size() << '\n';
+        driver->Cleanup();
+        FreeLibrary(library);
+        closesocket(socketHandle);
+        WSACleanup();
+        return peakInput > 0 ? 0 : 1;
+    }
+
+    pico::Packet packet{};
+    packet.signature = lan ? pico::lanMagic : pico::magic;
+    packet.streamId = 1;
+    packet.headValid = 1;
+    packet.head = {{0,1.7f,0},{0,0,0,1}};
+    packet.physicalCount = 3;
+    packet.status = pico::Status::Tracking;
+    packet.validMask = 7;
+    for (int i = 0; i < 3; ++i) packet.joints[i] = {{float(i),0,0},{0,0,0,1}};
+    const auto frames = [&](int count, bool correctTag) {
+        for (int i = 0; i < count; ++i) {
+            ++packet.sequence;
+            packet.tag = pico::tag(packet, key) ^ uint64_t(!correctTag);
+            const auto sent = sendto(socketHandle, reinterpret_cast<const char*>(&packet), sizeof(packet), 0,
+                                     reinterpret_cast<const sockaddr*>(&endpoint), sizeof(endpoint));
+            assert(sent == sizeof(packet));
+            Sleep(2);
+            driver->RunFrame();
+        }
+    };
+    frames(30, false);
+    assert(runtime.serials.empty());
+    pico::Ack response{};
+    assert(recv(socketHandle, reinterpret_cast<char*>(&response), sizeof(response), 0) == SOCKET_ERROR);
+    assert(WSAGetLastError() == WSAEWOULDBLOCK);
+    if (lan) {
+        const auto validSignature = packet.signature;
+        packet.signature = pico::magic;
+        frames(3, true);
+        assert(recv(socketHandle, reinterpret_cast<char*>(&response), sizeof(response), 0) == SOCKET_ERROR);
+        assert(WSAGetLastError() == WSAEWOULDBLOCK);
+        packet.signature = validSignature;
+    }
+    frames(42, true);
+    assert(recv(socketHandle, reinterpret_cast<char*>(&response), sizeof(response), 0) == sizeof(response));
+    assert(response.signature == (lan ? pico::lanAckMagic : pico::ackMagic) && response.streamId == packet.streamId);
+    assert(response.sequence > 30 && response.sequence <= packet.sequence && !response.reserved);
+    assert(response.tag == pico::tag(response, key));
+    assert(runtime.serials.size() == 3 && runtime.serials[0] == "PICO-STL-waist");
+    assert(runtime.poses[0].poseIsValid && std::abs(runtime.poses[0].vecPosition[0] - 1) < 1e-5);
+
+    if (lan) {
+        const auto other = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        assert(other != INVALID_SOCKET);
+        auto competing = packet;
+        competing.sequence += 100;
+        competing.joints[0].p.x = .25f;
+        for (const auto stream : {packet.streamId, packet.streamId + 1}) {
+            competing.streamId = stream;
+            competing.tag = pico::tag(competing, key);
+            assert(sendto(other, reinterpret_cast<const char*>(&competing), sizeof(competing), 0,
+                reinterpret_cast<const sockaddr*>(&endpoint), sizeof(endpoint)) == sizeof(competing));
+            Sleep(5);
+            driver->RunFrame();
+            assert(runtime.poses[0].poseIsValid && std::abs(runtime.poses[0].vecPosition[0] - 1) < 1e-5);
+        }
+        closesocket(other);
+    }
+
+    if (argc > 3) {
+        std::ofstream(settings / L"filters.txt") << "1 1 0 0 1 12 0 0 3 28 8 0\n";
+        Sleep(280);
+        frames(2, true);
+        packet.joints[0].p.x = .03f;
+        frames(1, true);
+        const auto eased = runtime.poses[0].vecPosition[0];
+        assert(eased > 1.0 && eased < 1.03);
+        std::ofstream(settings / L"filters.txt") << "1 0 0 0 1 12 0 0 3 28 8 0\n";
+        Sleep(280);
+        frames(1, true);
+        assert(std::abs(runtime.poses[0].vecPosition[0] - 1.03) < 1e-5);
+    }
+
+    ++packet.spaceEpoch;
+    packet.status = pico::Status::ObjectTracking;
+    packet.validMask = 0;
+    packet.objectMask = 3;
+    packet.objectIds[0] = 20;
+    packet.objectIds[1] = 40;
+    packet.objects[0] = {{0,0.1f,0},{0,0,0,1}};
+    packet.objects[1] = {{0,0.2f,0},{0,0,0,1}};
+    frames(42, true);
+    assert(runtime.serials.size() == 5 && !runtime.poses[0].deviceIsConnected);
+    assert(runtime.poses[3].poseIsValid && std::abs(runtime.poses[3].vecPosition[1] - 0.1) < 1e-5);
+    std::swap(packet.objectIds[0], packet.objectIds[1]);
+    std::swap(packet.objects[0], packet.objects[1]);
+    frames(5, true);
+    assert(runtime.serials.size() == 5 && std::abs(runtime.poses[3].vecPosition[1] - 0.1) < 1e-5);
+    Sleep(400);
+    driver->RunFrame();
+    assert(!runtime.poses[3].deviceIsConnected && !runtime.poses[3].poseIsValid);
+    driver->Cleanup();
+    FreeLibrary(library);
+    closesocket(socketHandle);
+    WSACleanup();
+}

@@ -1,0 +1,1455 @@
+#include <windows.h>
+#include <commctrl.h>
+#include <shellapi.h>
+
+#include "ui_text.hpp"
+
+#include <bit>
+#include <charconv>
+#include <functional>
+#include <future>
+#include <map>
+#include <memory>
+#include <optional>
+#include <vector>
+
+namespace bridge {
+namespace {
+constexpr wchar_t windowClass[] = L"PicoMotionBridge.Native";
+constexpr wchar_t viewportClass[] = L"PicoMotionBridge.Viewport";
+constexpr COLORREF paper = RGB(242, 247, 246), white = RGB(255, 255, 255);
+constexpr COLORREF ink = RGB(17, 39, 41), muted = RGB(69, 96, 98), teal = RGB(0, 107, 94);
+constexpr COLORREF blue = RGB(58, 100, 169), border = RGB(216, 228, 227);
+constexpr auto wrapText = DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
+
+enum Page : int { Root = -2, Summary, Tracking, Filtering, Connection, Guide };
+enum class Face { Body, Heading, Title, Metric, Small };
+enum class Tone { Normal, Secondary };
+enum Id : int {
+    Title = 100, Version, Notice, NavTracking, NavFilter, NavConnection,
+    SummaryCaption = 120, SummaryValue = 130,
+    RoleTitle = 140, RoleDetail, Recenter, ChartTitle, ChartLegend, Chart, TrackingDetail,
+    RolePresetBase = 150, RoleBase = 160,
+    FilterTitle = 180, OpenGuide, ProfileLabel, Profile, PositionLabel, Position, RotationLabel, Rotation,
+    WindowLabel, WindowSize, Spikes, FilterDetail, TimingTitle, TemporalLabel, Temporal, TemporalDetail,
+    PosHzLabel = 200, PosHz, PosBetaLabel, PosBeta, RotHzLabel, RotHz, RotBetaLabel, RotBeta,
+    BufferLabel, Buffer, PredictionLabel, Prediction,
+    NetworkTitle = 230, AddressLabel, Address, PortLabel, Port, SaveConnection, NetworkDetail,
+    DriverTitle, Register, Remove, DriverDetail,
+    SpinBase = 310, GuideTitle = 330, CloseGuide, GuideEntry = 340
+};
+
+struct Numeric {
+    int id;
+    float minimum, maximum, step;
+    float FilterSettings::*real;
+    unsigned FilterSettings::*whole;
+};
+constexpr Numeric numbers[] = {
+    {Buffer, 0, 40, 1, nullptr, &FilterSettings::bufferMs},
+    {Prediction, 0, 16, 1, nullptr, &FilterSettings::predictionMs},
+    {PosHz, 1, 24, .5f, &FilterSettings::positionHz, nullptr},
+    {RotHz, 1, 24, .5f, &FilterSettings::rotationHz, nullptr},
+    {PosBeta, 0, 20, .1f, &FilterSettings::positionBeta, nullptr},
+    {RotBeta, 0, 20, .1f, &FilterSettings::rotationBeta, nullptr},
+};
+
+struct Control {
+    HWND hwnd;
+    Page group;
+    Face face;
+    Tone tone;
+    RECT rect{};
+    RECT applied{};
+    bool placed = false;
+    bool shown = false;
+};
+
+std::wstring text(HWND window) {
+    std::wstring value(static_cast<size_t>(GetWindowTextLengthW(window)) + 1, L'\0');
+    value.resize(GetWindowTextW(window, value.data(), static_cast<int>(value.size())));
+    return value;
+}
+
+std::wstring trimmed(std::wstring value) {
+    const auto first = value.find_first_not_of(L" \t");
+    if (first == value.npos) return {};
+    return value.substr(first, value.find_last_not_of(L" \t") - first + 1);
+}
+
+template<class T>
+std::optional<T> parseNumber(const std::wstring& value) {
+    const auto trimmedValue = trimmed(value);
+    if (trimmedValue.empty() || trimmedValue.find_first_not_of(L"0123456789.,") != value.npos) return {};
+    std::string ascii;
+    for (const auto ch : trimmedValue) ascii += ch == L',' ? '.' : static_cast<char>(ch);
+    T number{};
+    const auto end = ascii.data() + ascii.size();
+    const auto parsed = std::from_chars(ascii.data(), end, number);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) return {};
+    return number;
+}
+
+std::wstring heading(const Status& status) {
+    constexpr std::pair<std::string_view, std::wstring_view> headings[] = {
+        {"tracking", L"身体追踪中"}, {"objects", L"物体追踪中"}, {"alignment", L"正在对齐"},
+        {"steamlink", L"等待 Steam Link"}, {"head_pose", L"等待头显姿态"}, {"socket", L"端口打开失败"},
+        {"pico_calibration", L"请在头显校准"}, {"body_lost", L"等待身体姿态"}, {"paused", L"等待 OpenXR"},
+        {"no_roles", L"等待已启用关节"}, {"object_waiting", L"等待物体姿态"},
+        {"unsupported", L"追踪接口不可用"}, {"object_unsupported", L"追踪接口不可用"},
+        {"xr_error", L"OpenXR 错误"}, {"waiting", L"等待头显"}, {"object_limit", L"等待设备注册"},
+    {"config", L"等待连接设置"},
+    };
+    for (const auto& [key, value] : headings) if (status.state == key) return std::wstring(value);
+    return L"SteamVR 未连接";
+}
+
+std::wstring trackingSummary(const Status& status) {
+    if (status.state == "offline") return L"启动 SteamVR 后，这里会显示驱动状态。";
+    std::wstring active;
+    for (size_t i = 0; i < roleNames.size(); ++i) {
+        if (status.roles & (1u << i)) {
+            if (!active.empty()) active += L"、";
+            active += roleNames[i];
+        }
+    }
+    std::wstring detail = L"实体追踪器 " + (status.physical < 0 ? L"未知" : std::to_wstring(status.physical)) +
+        L"  ·  独立物体 " + std::to_wstring(status.objects) + L"\n" +
+        (active.empty() ? L"等待身体追踪点" : active);
+    if (status.state == "xr_error") detail += L"\nOpenXR 返回值 " + std::to_wstring(status.xr);
+    if (!status.filterDriver) detail += L"\n检测到旧版驱动。要启用滤波，请在「连接与驱动」注册本版后重启 SteamVR。";
+    return detail;
+}
+
+bool isCombo(int id) {
+    return id == Profile || id == Position || id == Rotation || id == WindowSize || id == Temporal;
+}
+
+std::wstring choiceText(HWND control, int index) {
+    const auto length = SendMessageW(control, CB_GETLBTEXTLEN, index, 0);
+    if (length == CB_ERR) return {};
+    std::wstring value(static_cast<size_t>(length + 1), L'\0');
+    const auto count = SendMessageW(control, CB_GETLBTEXT, index, reinterpret_cast<LPARAM>(value.data()));
+    value.resize(static_cast<size_t>(std::max<LRESULT>(0, count)));
+    return value;
+}
+
+class Window {
+public:
+    Window(HINSTANCE module, Store store, bool testing)
+        : module_(module), store_(std::move(store)), testing_(testing) {}
+    ~Window() {
+        if (IsWindow(hwnd_)) DestroyWindow(hwnd_);
+        for (auto font : fonts_) if (font) DeleteObject(font);
+        DeleteObject(paperBrush_);
+    }
+
+    void create(int show);
+    bool dialogMessage(MSG& message) { return IsDialogMessageW(hwnd_, &message) != FALSE; }
+    void verify(const fs::path& output);
+
+private:
+    static LRESULT CALLBACK route(HWND window, UINT msg, WPARAM wparam, LPARAM lparam);
+    static LRESULT CALLBACK routeViewport(HWND window, UINT msg, WPARAM wparam, LPARAM lparam);
+    static LRESULT CALLBACK inputProc(HWND window, UINT msg, WPARAM wparam, LPARAM lparam,
+                                      UINT_PTR id, DWORD_PTR data);
+    LRESULT handle(HWND window, UINT msg, WPARAM wparam, LPARAM lparam);
+    LRESULT viewportMessage(UINT msg, WPARAM wparam, LPARAM lparam);
+
+    HWND add(int id, Page page, const wchar_t* kind, std::wstring_view value, DWORD style,
+             Face face = Face::Body, Tone tone = Tone::Normal, DWORD extended = 0);
+    void label(int id, Page page, std::wstring_view value, Face face = Face::Body, Tone tone = Tone::Normal);
+    void button(int id, Page page, std::wstring_view value);
+    HWND combo(int id, std::initializer_list<const wchar_t*> options);
+    void edit(int id, Page page);
+    void checkbox(int id, Page page, std::wstring_view value);
+    void buildControls();
+    void setFonts();
+
+    int px(int value) const { return MulDiv(value, static_cast<int>(dpi_), 96); }
+    HWND item(int id) const { return controls_.at(id).hwnd; }
+    bool setText(int id, const std::wstring& value);
+    void selected(int id, int index) { SendMessageW(item(id), CB_SETCURSEL, index, 0); }
+    int selection(int id) const { return static_cast<int>(SendMessageW(item(id), CB_GETCURSEL, 0, 0)); }
+    void checked(int id, bool enabled) { SendMessageW(item(id), BM_SETCHECK, enabled ? BST_CHECKED : BST_UNCHECKED, 0); }
+    bool checked(int id) const { return SendMessageW(item(id), BM_GETCHECK, 0, 0) == BST_CHECKED; }
+    void enabled(int id, bool enable) { EnableWindow(item(id), enable); }
+
+    int lineHeight(Face face) const;
+    int textWidth(int id, const std::wstring& value) const;
+    int labelHeight(int id, int width) const;
+    void place(int id, int x, int y, int width, int height);
+    int placeLabel(int id, int x, int y, int width);
+    int flow(const std::vector<int>& ids, int x, int y, int width);
+    int field(int labelId, int input, int x, int y, int width);
+    int pairFields(int left, int right, int x, int y, int width);
+    int summary(int x, int y, int width);
+    int tracking(int x, int y, int width, bool wide);
+    int filtering(int x, int y, int width, bool wide);
+    int connection(int x, int y, int width, bool wide);
+    int guidePage(int x, int y, int width);
+    int card(int x, int y, int width, const std::function<int(int, int, int)>& content);
+    void layout();
+    void positionControls();
+    void scrollTo(int offset);
+    void ensureVisible(const Control& control);
+    void paintViewport();
+    void drawChart(const DRAWITEMSTRUCT& item) const;
+
+    void switchPage(Page page);
+    void dispatch(int id, int event);
+    bool spin(int id, const NMUPDOWN& change);
+    void applyRoles(unsigned mask, bool save);
+    void loadFilters(const FilterSettings& value);
+    void describeFilters();
+    void saveFilters();
+    float numericValue(const Numeric& field) const;
+    bool commitNumber(int id);
+    void changeFilter(int id);
+    void updateStatus();
+    void showStatus(const Status& status);
+    void tell(const std::wstring& message);
+    void startRegistration(bool remove);
+    void checkRegistration();
+    void runAction(const std::function<void()>& command);
+    void capture(const fs::path& file);
+
+    HINSTANCE module_;
+    Store store_;
+    bool testing_;
+    HWND hwnd_ = nullptr, view_ = nullptr;
+    std::map<int, Control> controls_;
+    std::array<HFONT, 5> fonts_{};
+    HBRUSH paperBrush_ = CreateSolidBrush(paper);
+    HDC measure_ = nullptr;
+    UINT dpi_ = 96;
+    Page page_ = Tracking;
+    int scroll_ = 0, documentHeight_ = 0, wheelDelta_ = 0;
+    bool built_ = false, layingOut_ = false, updating_ = false, closing_ = false, closeAfterRegistration_ = false;
+    bool activeTracking_ = false;
+    std::vector<RECT> cards_;
+    FilterSettings filters_, savedFilters_;
+    std::array<POINT, 48> history_{};
+    size_t nextSample_ = 0;
+    std::future<std::wstring> registration_;
+};
+
+void Window::create(int show) {
+    const WNDCLASSW top{CS_HREDRAW | CS_VREDRAW, route, 0, 0, module_, LoadIconW(nullptr, IDI_APPLICATION),
+        LoadCursorW(nullptr, IDC_ARROW), paperBrush_, nullptr, windowClass};
+    const WNDCLASSW child{0, routeViewport, 0, 0, module_, nullptr, LoadCursorW(nullptr, IDC_ARROW),
+        nullptr, nullptr, viewportClass};
+    if (!RegisterClassW(&top) || !RegisterClassW(&child))
+        throw Error{L"无法初始化 Windows 窗口。"};
+    hwnd_ = CreateWindowExW(WS_EX_CONTROLPARENT, windowClass, L"PICO Motion Bridge",
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, testing_ ? -16000 : CW_USEDEFAULT, testing_ ? -16000 : CW_USEDEFAULT,
+        1032, 735, nullptr, nullptr, module_, this);
+    if (!hwnd_) throw Error{L"无法创建 PICO Motion Bridge 窗口。"};
+    dpi_ = GetDpiForWindow(hwnd_);
+    view_ = CreateWindowExW(WS_EX_CONTROLPARENT, viewportClass, L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_CLIPCHILDREN,
+        0, 0, 1, 1, hwnd_, nullptr, module_, this);
+    if (!view_) throw Error{L"无法创建设置区域。"};
+
+    buildControls();
+    SetWindowPos(view_, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+    setFonts();
+    const auto connection = store_.connection();
+    applyRoles(connection.roles, false);
+    setText(Address, store_.address());
+    setText(Port, std::to_wstring(connection.port));
+    savedFilters_ = store_.filters();
+    loadFilters(savedFilters_);
+    built_ = true;
+    updateStatus();
+    const DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+    RECT size{0, 0, px(1000), px(715)};
+    AdjustWindowRectExForDpi(&size, style, FALSE, WS_EX_CONTROLPARENT, dpi_);
+    MONITORINFO monitor{sizeof(MONITORINFO)};
+    GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &monitor);
+    const auto& area = monitor.rcWork;
+    const int width = std::min(size.right - size.left, area.right - area.left);
+    const int height = std::min(size.bottom - size.top, area.bottom - area.top);
+    SetWindowPos(hwnd_, nullptr, testing_ ? -16000 : area.left + (area.right - area.left - width) / 2,
+        testing_ ? -16000 : area.top + (area.bottom - area.top - height) / 2, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+    switchPage(Tracking);
+    ShowWindow(hwnd_, show);
+    UpdateWindow(hwnd_);
+    if (!testing_) SetTimer(hwnd_, 1, 400, nullptr);
+}
+
+HWND Window::add(int id, Page page, const wchar_t* kind, std::wstring_view value, DWORD style,
+                 Face face, Tone tone, DWORD extended) {
+    const auto parent = page == Root ? hwnd_ : view_;
+    HWND control = CreateWindowExW(extended, kind, std::wstring(value).c_str(),
+        WS_CHILD | WS_CLIPSIBLINGS | style, 0, 0, 1, 1, parent,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), module_, nullptr);
+    if (!control) throw Error{L"无法创建 Windows 控件。"};
+    controls_.emplace(id, Control{control, page, face, tone});
+    if (style & WS_TABSTOP)
+        SetWindowSubclass(control, inputProc, static_cast<UINT_PTR>(id), reinterpret_cast<DWORD_PTR>(this));
+    return control;
+}
+
+void Window::label(int id, Page page, std::wstring_view value, Face face, Tone tone) {
+    add(id, page, WC_STATICW, value, SS_LEFT | SS_NOPREFIX, face, tone);
+}
+
+void Window::button(int id, Page page, std::wstring_view value) {
+    add(id, page, WC_BUTTONW, value, WS_TABSTOP | BS_PUSHBUTTON);
+}
+
+HWND Window::combo(int id, std::initializer_list<const wchar_t*> options) {
+    auto control = add(id, Filtering, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL);
+    for (auto option : options) SendMessageW(control, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(option));
+    return control;
+}
+
+void Window::edit(int id, Page page) {
+    auto control = add(id, page, WC_EDITW, L"", WS_TABSTOP | ES_AUTOHSCROLL, Face::Body, Tone::Normal, WS_EX_CLIENTEDGE);
+    SendMessageW(control, EM_SETLIMITTEXT, id == Address ? 15 : id == Port ? 5 : 16, 0);
+}
+
+void Window::checkbox(int id, Page page, std::wstring_view value) {
+    add(id, page, WC_BUTTONW, value, WS_TABSTOP | BS_AUTOCHECKBOX);
+}
+
+void Window::buildControls() {
+    label(Title, Root, L"PICO Motion Bridge", Face::Title);
+    label(Version, Root, L"Windows 1.3.0", Face::Small, Tone::Secondary);
+    button(NavTracking, Root, L"追踪器");
+    button(NavFilter, Root, L"滤波与插帧");
+    button(NavConnection, Root, L"连接与驱动");
+    label(Notice, Root, L"", Face::Small, Tone::Secondary);
+    const wchar_t* captions[] = {L"串流状态", L"头显入包 / 秒", L"SteamVR 提交 / 秒", L"SteamVR 追踪点"};
+    for (int i = 0; i < 4; ++i) {
+        label(SummaryCaption + i, Summary, captions[i], Face::Small, Tone::Secondary);
+        label(SummaryValue + i, Summary, i ? L"—" : L"SteamVR 未连接", i ? Face::Metric : Face::Heading);
+    }
+
+    label(RoleTitle, Tracking, L"身体追踪点", Face::Heading);
+    label(RoleDetail, Tracking, L"在 SteamVR 的「管理追踪器」里分配游戏角色。", Face::Body, Tone::Secondary);
+    for (int i = 0; i < std::size(rolePresets); ++i) button(RolePresetBase + i, Tracking, rolePresets[i].label);
+    for (int i = 0; i < std::size(roleNames); ++i) checkbox(RoleBase + i, Tracking, roleNames[i]);
+    button(Recenter, Tracking, L"重新对齐 SteamVR");
+    label(ChartTitle, Tracking, L"信号监测", Face::Heading);
+    label(ChartLegend, Tracking, L"头显入包（绿） / SteamVR 提交（蓝）", Face::Small, Tone::Secondary);
+    add(Chart, Tracking, WC_STATICW, L"头显入包和 SteamVR 提交速率折线图", SS_OWNERDRAW);
+    label(TrackingDetail, Tracking, L"", Face::Body, Tone::Secondary);
+
+    label(FilterTitle, Filtering, L"姿态滤波", Face::Heading);
+    button(OpenGuide, Filtering, L"算法怎么选");
+    label(ProfileLabel, Filtering, L"预设");
+    const auto profile = combo(Profile, {});
+    for (const auto& preset : profiles)
+        SendMessageW(profile, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(preset.name));
+    SendMessageW(profile, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"自定义"));
+    label(PositionLabel, Filtering, L"位置算法");
+    label(RotationLabel, Filtering, L"旋转算法");
+    auto fillMethods = [&](int id) {
+        auto control = add(id, Filtering, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL);
+        for (const auto& method : methods) SendMessageW(control, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(method.name));
+    };
+    fillMethods(Position);
+    fillMethods(Rotation);
+    label(WindowLabel, Filtering, L"窗口长度");
+    combo(WindowSize, {L"3 帧", L"5 帧", L"7 帧"});
+    checkbox(Spikes, Filtering, L"抑制孤立跳点");
+    label(FilterDetail, Filtering, L"", Face::Body, Tone::Secondary);
+    label(TimingTitle, Filtering, L"延迟与响应", Face::Heading);
+    label(TemporalLabel, Filtering, L"输出方式");
+    combo(Temporal, {temporalChoices[0].name, temporalChoices[1].name, temporalChoices[2].name});
+    constexpr const wchar_t* numericLabels[] = {L"缓冲 ms", L"预测 ms", L"位置 Hz", L"旋转 Hz", L"位置 β", L"旋转 β"};
+    for (size_t i = 0; i < std::size(numbers); ++i) {
+        const int id = numbers[i].id;
+        label(id - 1, Filtering, numericLabels[i]);
+        edit(id, Filtering);
+        auto buddy = add(SpinBase + static_cast<int>(i), Filtering, UPDOWN_CLASSW, L"", UDS_ARROWKEYS | UDS_NOTHOUSANDS);
+        SendMessageW(buddy, UDM_SETBUDDY, reinterpret_cast<WPARAM>(item(id)), 0);
+        SendMessageW(buddy, UDM_SETRANGE32, 0, 1000);
+        SendMessageW(buddy, UDM_SETPOS32, 0, 500);
+    }
+    label(TemporalDetail, Filtering, L"", Face::Body, Tone::Secondary);
+
+    label(NetworkTitle, Connection, L"局域网连接", Face::Heading);
+    label(AddressLabel, Connection, L"电脑 IPv4");
+    edit(Address, Connection);
+    label(PortLabel, Connection, L"UDP 端口");
+    edit(Port, Connection);
+    button(SaveConnection, Connection, L"保存连接设置");
+    label(NetworkDetail, Connection, L"在头显 Bridge 的「修改电脑连接」里填写上面的电脑 IPv4 和 UDP 端口。",
+          Face::Body, Tone::Secondary);
+    label(DriverTitle, Connection, L"SteamVR 驱动", Face::Heading);
+    button(Register, Connection, L"注册驱动");
+    button(Remove, Connection, L"移除驱动");
+    label(DriverDetail, Connection, L"安装或切换驱动后重启 SteamVR。日常串流可关闭本控制台。",
+          Face::Body, Tone::Secondary);
+
+    label(GuideTitle, Guide, L"怎么选滤波和插帧", Face::Heading);
+    button(CloseGuide, Guide, L"返回滤波设置");
+    for (int i = 0; i < std::size(guide); ++i) {
+        label(GuideEntry + i * 2, Guide, guide[i].title, Face::Heading);
+        label(GuideEntry + i * 2 + 1, Guide, guide[i].text, Face::Body, Tone::Secondary);
+    }
+}
+
+void Window::setFonts() {
+    const auto previous = fonts_;
+    constexpr int logicalHeights[] = {15, 20, 30, 26, 13};
+    for (size_t i = 0; i < fonts_.size(); ++i) {
+        fonts_[i] = CreateFontW(-px(logicalHeights[i]), 0, 0, 0, i == 0 || i == 4 ? FW_NORMAL : FW_SEMIBOLD,
+            FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+    }
+    for (auto& [id, control] : controls_) {
+        SendMessageW(control.hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(fonts_[static_cast<size_t>(control.face)]), TRUE);
+        control.applied = {};
+    }
+    for (auto font : previous) if (font) DeleteObject(font);
+}
+
+bool Window::setText(int id, const std::wstring& value) {
+    auto window = item(id);
+    if (text(window) == value) return false;
+    SetWindowTextW(window, value.c_str());
+    return true;
+}
+
+int Window::lineHeight(Face face) const {
+    const auto previous = SelectObject(measure_, fonts_[static_cast<size_t>(face)]);
+    TEXTMETRICW metric{};
+    GetTextMetricsW(measure_, &metric);
+    SelectObject(measure_, previous);
+    return metric.tmHeight;
+}
+
+int Window::textWidth(int id, const std::wstring& value) const {
+    const auto previous = SelectObject(measure_, fonts_[static_cast<size_t>(controls_.at(id).face)]);
+    SIZE size{};
+    GetTextExtentPoint32W(measure_, value.data(), static_cast<int>(value.size()), &size);
+    SelectObject(measure_, previous);
+    return size.cx;
+}
+
+int Window::labelHeight(int id, int width) const {
+    const auto& control = controls_.at(id);
+    const auto value = text(control.hwnd);
+    RECT bounds{0, 0, std::max(1, width - px(3)), 0};
+    const auto previous = SelectObject(measure_, fonts_[static_cast<size_t>(control.face)]);
+    DrawTextW(measure_, value.c_str(), -1, &bounds, wrapText | DT_CALCRECT);
+    SelectObject(measure_, previous);
+    return std::max(lineHeight(control.face), static_cast<int>(bounds.bottom)) + px(4);
+}
+
+void Window::place(int id, int x, int y, int width, int height) {
+    auto& control = controls_.at(id);
+    control.rect = {x, y, x + std::max(1, width), y + std::max(1, height)};
+    control.placed = true;
+}
+
+int Window::placeLabel(int id, int x, int y, int width) {
+    const int height = labelHeight(id, width);
+    place(id, x, y, width, height);
+    return y + height;
+}
+
+int Window::flow(const std::vector<int>& ids, int x, int y, int width) {
+    const int gap = px(8), height = std::max(px(34), lineHeight(Face::Body) + px(12));
+    int left = x;
+    for (const auto id : ids) {
+        const int itemWidth = std::min(width, textWidth(id, text(item(id))) + px(28));
+        if (left != x && left + itemWidth > x + width) {
+            y += height + gap;
+            left = x;
+        }
+        place(id, left, y, itemWidth, height);
+        left += itemWidth + gap;
+    }
+    return y + height;
+}
+
+int Window::field(int labelId, int input, int x, int y, int width) {
+    const int line = lineHeight(Face::Body);
+    const int labelWidth = std::min(px(115), width / 3);
+    const int height = std::max(px(32), line + px(12));
+    const int descriptionHeight = labelHeight(labelId, labelWidth - px(8));
+    y += px(3);
+    place(labelId, x, y + std::max(0, (height - descriptionHeight) / 2), labelWidth - px(8), descriptionHeight);
+    place(input, x + labelWidth, y, width - labelWidth, height);
+    if (isCombo(input)) {
+        auto control = item(input);
+        int natural = 0;
+        const auto count = SendMessageW(control, CB_GETCOUNT, 0, 0);
+        for (int i = 0; i < count; ++i) natural = std::max(natural, textWidth(input, choiceText(control, i)));
+        SendMessageW(control, CB_SETDROPPEDWIDTH, std::max(width - labelWidth, natural + px(34)), 0);
+    }
+    return y + std::max(height, descriptionHeight) + px(8);
+}
+
+int Window::pairFields(int left, int right, int x, int y, int width) {
+    const int gap = px(14), fieldWidth = (width - gap) / 2;
+    const int height = std::max(px(31), lineHeight(Face::Body) + px(10));
+    const int arrowWidth = px(23);
+    const int top = y + std::max(labelHeight(left - 1, fieldWidth), labelHeight(right - 1, fieldWidth)) + px(3);
+    for (const auto id : {left, right}) {
+        placeLabel(id - 1, x, y, fieldWidth);
+        place(id, x, top, fieldWidth - arrowWidth, height);
+        const auto index = std::find_if(std::begin(numbers), std::end(numbers), [id](const Numeric& n) {
+            return n.id == id;
+        }) - std::begin(numbers);
+        place(SpinBase + static_cast<int>(index), x + fieldWidth - arrowWidth, top, arrowWidth, height);
+        x += fieldWidth + gap;
+    }
+    return top + height + px(9);
+}
+
+int Window::card(int x, int y, int width, const std::function<int(int, int, int)>& content) {
+    const int inset = px(17);
+    const int bottom = content(x + inset, y + inset, width - 2 * inset) + inset;
+    cards_.push_back({x, y, x + width, bottom});
+    return bottom;
+}
+
+int Window::summary(int x, int y, int width) {
+    const int count = width >= px(664) ? 4 : 2;
+    const int gap = px(10), inset = px(12);
+    const int colWidth = (width - (count - 1) * gap) / count;
+    const int textWidth = colWidth - 2 * inset;
+    for (int row = 0; row < 4; row += count) {
+        int captionHeight = 0, valueHeight = 0;
+        for (int i = row; i < row + count; ++i) {
+            captionHeight = std::max(captionHeight, labelHeight(SummaryCaption + i, textWidth));
+            valueHeight = std::max(valueHeight, labelHeight(SummaryValue + i, textWidth));
+        }
+        const int height = 2 * inset + captionHeight + valueHeight + px(3);
+        for (int col = 0; col < count; ++col) {
+            const int left = x + col * (colWidth + gap);
+            const int i = row + col;
+            cards_.push_back({left, y, left + colWidth, y + height});
+            place(SummaryCaption + i, left + inset, y + inset, textWidth, captionHeight);
+            place(SummaryValue + i, left + inset, y + inset + captionHeight + px(3), textWidth, valueHeight);
+        }
+        y += height + gap;
+    }
+    return y + px(3);
+}
+
+int Window::tracking(int x, int y, int width, bool wide) {
+    const int gutter = px(12), leftWidth = wide ? (width - gutter) * 56 / 100 : width;
+    const int leftEnd = card(x, y, leftWidth, [&](int l, int t, int w) {
+        t = placeLabel(RoleTitle, l, t, w) + px(3);
+        t = placeLabel(RoleDetail, l, t, w) + px(10);
+        t = flow({RolePresetBase, RolePresetBase + 1, RolePresetBase + 2, RolePresetBase + 3,
+                  RolePresetBase + 4, RolePresetBase + 5}, l, t, w) + px(10);
+        const int cols = w >= px(270) ? 3 : 2;
+        const int columnWidth = w / cols, height = std::max(px(29), lineHeight(Face::Body) + px(7));
+        for (int i = 0; i < static_cast<int>(roleNames.size()); ++i)
+            place(RoleBase + i, l + (i % cols) * columnWidth, t + (i / cols) * height, columnWidth, height);
+        t += ((static_cast<int>(roleNames.size()) + cols - 1) / cols) * height + px(6);
+        return flow({Recenter}, l, t, w);
+    });
+    const int rightEnd = card(wide ? x + leftWidth + gutter : x, wide ? y : leftEnd + gutter,
+        wide ? width - leftWidth - gutter : width, [&](int l, int t, int w) {
+            t = placeLabel(ChartTitle, l, t, w) + px(3);
+            t = placeLabel(ChartLegend, l, t, w) + px(8);
+            place(Chart, l, t, w, px(142));
+            return placeLabel(TrackingDetail, l, t + px(152), w);
+        });
+    return std::max(leftEnd, rightEnd);
+}
+
+int Window::filtering(int x, int y, int width, bool wide) {
+    const int gutter = px(12), leftWidth = wide ? (width - gutter) / 2 : width;
+    const int leftEnd = card(x, y, leftWidth, [&](int l, int t, int w) {
+        const int buttonWidth = textWidth(OpenGuide, text(item(OpenGuide))) + px(24);
+        const int buttonHeight = lineHeight(Face::Body) + px(12);
+        const int headingHeight = labelHeight(FilterTitle, w - buttonWidth - px(8));
+        place(FilterTitle, l, t + std::max(0, (buttonHeight - headingHeight) / 2),
+            w - buttonWidth - px(8), headingHeight);
+        place(OpenGuide, l + w - buttonWidth, t, buttonWidth, buttonHeight);
+        t += std::max(headingHeight, buttonHeight) + px(7);
+        for (const auto id : {Profile, Position, Rotation, WindowSize}) t = field(id - 1, id, l, t, w);
+        const int checkHeight = std::max(px(29), lineHeight(Face::Body) + px(7));
+        place(Spikes, l, t, w, checkHeight);
+        return placeLabel(FilterDetail, l, t + checkHeight + px(6), w);
+    });
+    const int rightEnd = card(wide ? x + leftWidth + gutter : x, wide ? y : leftEnd + gutter,
+        wide ? width - leftWidth - gutter : width, [&](int l, int t, int w) {
+            t = placeLabel(TimingTitle, l, t, w) + px(5);
+            t = field(TemporalLabel, Temporal, l, t, w);
+            t = pairFields(Buffer, Prediction, l, t, w);
+            t = pairFields(PosHz, RotHz, l, t, w);
+            t = pairFields(PosBeta, RotBeta, l, t, w);
+            return placeLabel(TemporalDetail, l, t + px(4), w);
+        });
+    return std::max(leftEnd, rightEnd);
+}
+
+int Window::connection(int x, int y, int width, bool wide) {
+    const int gutter = px(12), leftWidth = wide ? (width - gutter) / 2 : width;
+    const int leftEnd = card(x, y, leftWidth, [&](int l, int t, int w) {
+        t = placeLabel(NetworkTitle, l, t, w) + px(5);
+        t = field(AddressLabel, Address, l, t, w);
+        t = field(PortLabel, Port, l, t, w);
+        t = flow({SaveConnection}, l, t, w) + px(10);
+        return placeLabel(NetworkDetail, l, t, w);
+    });
+    const int rightEnd = card(wide ? x + leftWidth + gutter : x, wide ? y : leftEnd + gutter,
+        wide ? width - leftWidth - gutter : width, [&](int l, int t, int w) {
+            t = placeLabel(DriverTitle, l, t, w) + px(6);
+            t = flow({Register, Remove}, l, t, w) + px(10);
+            return placeLabel(DriverDetail, l, t, w);
+        });
+    return std::max(leftEnd, rightEnd);
+}
+
+int Window::guidePage(int x, int y, int width) {
+    return card(x, y, width, [&](int l, int t, int w) {
+        t = flow({CloseGuide}, l, t, w) + px(12);
+        t = placeLabel(GuideTitle, l, t, w) + px(10);
+        for (int i = 0; i < std::size(guide); ++i) {
+            t = placeLabel(GuideEntry + i * 2, l, t, w) + px(2);
+            t = placeLabel(GuideEntry + i * 2 + 1, l, t, w) + px(12);
+        }
+        return t;
+    });
+}
+
+void Window::layout() {
+    if (!built_ || layingOut_ || IsIconic(hwnd_)) return;
+    layingOut_ = true;
+    RECT client{};
+    GetClientRect(hwnd_, &client);
+    measure_ = GetDC(hwnd_);
+    for (auto& [id, control] : controls_) control.placed = false;
+    const int inset = px(22), right = std::max(inset + 1, static_cast<int>(client.right) - inset);
+    const int width = right - inset;
+    const int titleY = px(14);
+    const int versionWidth = textWidth(Version, text(item(Version))) + px(8);
+    int navY;
+    if (width >= px(470)) {
+        const int titleHeight = labelHeight(Title, width - versionWidth - px(10));
+        place(Title, inset, titleY, width - versionWidth - px(10), titleHeight);
+        placeLabel(Version, right - versionWidth, titleY + px(8), versionWidth);
+        navY = titleY + titleHeight + px(6);
+    } else {
+        navY = placeLabel(Title, inset, titleY, width);
+        navY = placeLabel(Version, inset, navY, width) + px(5);
+    }
+    const int navBottom = flow({NavTracking, NavFilter, NavConnection}, inset, navY, width);
+    const int viewportTop = navBottom + px(12);
+    const int footerHeight = text(item(Notice)).empty() ? 0 : labelHeight(Notice, width) + px(8);
+    if (footerHeight) place(Notice, inset, static_cast<int>(client.bottom) - footerHeight,
+                            width, footerHeight - px(5));
+    const int viewHeight = std::max(1, static_cast<int>(client.bottom) - viewportTop - footerHeight);
+    SetWindowPos(view_, nullptr, 0, viewportTop, client.right, viewHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+    RECT viewport{};
+    GetClientRect(view_, &viewport);
+    const int bodyWidth = std::max(px(126), static_cast<int>(viewport.right) - 2 * inset);
+    const bool wide = bodyWidth >= px(760);
+    cards_.clear();
+    const int top = summary(inset, 0, bodyWidth);
+    int bottom = top;
+    switch (page_) {
+    case Tracking: bottom = tracking(inset, top, bodyWidth, wide); break;
+    case Filtering: bottom = filtering(inset, top, bodyWidth, wide); break;
+    case Connection: bottom = connection(inset, top, bodyWidth, wide); break;
+    case Guide: bottom = guidePage(inset, top, bodyWidth); break;
+    default: break;
+    }
+    documentHeight_ = bottom + px(16);
+    ReleaseDC(hwnd_, measure_);
+    measure_ = nullptr;
+    scrollTo(scroll_);
+    layingOut_ = false;
+}
+
+void Window::positionControls() {
+    for (auto& [id, control] : controls_) {
+        if (!control.placed) {
+            if (control.shown) {
+                control.shown = false;
+                ShowWindow(control.hwnd, SW_HIDE);
+            }
+            continue;
+        }
+        RECT rect = control.rect;
+        if (control.group != Root) OffsetRect(&rect, 0, -scroll_);
+        if (isCombo(id)) rect.bottom += px(230); // This height includes the drop-down list.
+        if (control.shown && EqualRect(&rect, &control.applied)) continue;
+        const UINT flags = SWP_NOACTIVATE | SWP_NOZORDER | (control.shown ? 0 : SWP_SHOWWINDOW);
+        control.applied = rect;
+        control.shown = true;
+        SetWindowPos(control.hwnd, nullptr, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, flags);
+    }
+}
+
+void Window::scrollTo(int offset) {
+    RECT client{};
+    GetClientRect(view_, &client);
+    scroll_ = std::clamp(offset, 0, std::max(0, documentHeight_ - static_cast<int>(client.bottom)));
+    SCROLLINFO info{sizeof(SCROLLINFO), SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
+        0, std::max(0, documentHeight_ - 1), static_cast<UINT>(client.bottom), scroll_, 0};
+    SetScrollInfo(view_, SB_VERT, &info, TRUE);
+    positionControls();
+    InvalidateRect(view_, nullptr, FALSE);
+}
+
+void Window::ensureVisible(const Control& control) {
+    if (!control.placed || control.group == Root || layingOut_) return;
+    RECT viewport{};
+    GetClientRect(view_, &viewport);
+    if (control.rect.top < scroll_) scrollTo(control.rect.top);
+    else if (control.rect.bottom > scroll_ + viewport.bottom)
+        scrollTo(std::max(static_cast<int>(control.rect.top), static_cast<int>(control.rect.bottom - viewport.bottom)));
+}
+
+void Window::paintViewport() {
+    PAINTSTRUCT paint{};
+    const auto dc = BeginPaint(view_, &paint);
+    FillRect(dc, &paint.rcPaint, paperBrush_);
+    for (RECT rect : cards_) {
+        OffsetRect(&rect, 0, -scroll_);
+        RECT overlap{};
+        if (IntersectRect(&overlap, &rect, &paint.rcPaint))
+            FillRect(dc, &overlap, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+    }
+    EndPaint(view_, &paint);
+}
+
+void Window::drawChart(const DRAWITEMSTRUCT& draw) const {
+    const auto dc = draw.hDC;
+    RECT rect = draw.rcItem;
+    FillRect(dc, &rect, paperBrush_);
+    InflateRect(&rect, -px(12), -px(12));
+    const int width = rect.right - rect.left, height = rect.bottom - rect.top;
+    if (width <= 0 || height <= 0) return;
+    const auto grid = CreatePen(PS_SOLID, 1, border);
+    const auto previous = SelectObject(dc, grid);
+    for (int i = 0; i < 4; ++i) {
+        const int y = rect.top + i * height / 3;
+        MoveToEx(dc, rect.left, y, nullptr);
+        LineTo(dc, rect.right, y);
+    }
+    long peak = 90;
+    for (const auto& rate : history_) peak = std::max({peak, rate.x, rate.y});
+    for (const bool output : {false, true}) {
+        const auto pen = CreatePen(PS_SOLID, std::max(1, px(2)), output ? blue : teal);
+        SelectObject(dc, pen);
+        std::array<POINT, 48> points{};
+        for (size_t i = 0; i < points.size(); ++i) {
+            const auto rate = history_[(i + nextSample_) % history_.size()];
+            points[i] = {rect.left + static_cast<long>(i) * width / static_cast<long>(points.size() - 1),
+                rect.bottom - MulDiv(output ? rate.y : rate.x, height, peak)};
+        }
+        Polyline(dc, points.data(), static_cast<int>(points.size()));
+        SelectObject(dc, previous);
+        DeleteObject(pen);
+    }
+    DeleteObject(grid);
+}
+
+void Window::switchPage(Page page) {
+    page_ = page;
+    scroll_ = 0;
+    const auto selectedPage = page == Guide ? Filtering : page;
+    for (const auto id : {NavTracking, NavFilter, NavConnection})
+        SendMessageW(item(id), BM_SETSTYLE, id == NavTracking + static_cast<int>(selectedPage) ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON, TRUE);
+    const auto before = GetFocus();
+    layout();
+    if (page == Guide) SetFocus(item(CloseGuide));
+    else if (before && !IsWindowVisible(before)) SetFocus(item(NavTracking + static_cast<int>(page)));
+}
+
+void Window::applyRoles(unsigned mask, bool save) {
+    if (save) {
+        auto config = store_.connection();
+        config.roles = mask;
+        store_.saveConnection(config);
+    }
+    for (int i = 0; i < static_cast<int>(roleNames.size()); ++i) checked(RoleBase + i, (mask & (1u << i)) != 0);
+    if (save) tell(L"已启用 " + std::to_wstring(std::popcount(mask)) + L" 个身体追踪点。");
+}
+
+void Window::loadFilters(const FilterSettings& value) {
+    updating_ = true;
+    filters_ = value;
+    selected(Position, static_cast<int>(value.position));
+    selected(Rotation, static_cast<int>(value.rotation));
+    selected(Temporal, static_cast<int>(value.resample));
+    selected(WindowSize, static_cast<int>((value.window - 3) / 2));
+    checked(Spikes, value.rejectSpikes);
+    for (const auto& number : numbers) {
+        const auto text = number.real ? widen(decimal(value.*number.real)) : std::to_wstring(value.*number.whole);
+        setText(number.id, text);
+    }
+    describeFilters();
+    updating_ = false;
+}
+
+void Window::describeFilters() {
+    const auto match = std::ranges::find(profiles, filters_, &FilterPreset::settings);
+    selected(Profile, static_cast<int>(match - std::begin(profiles)));
+    const auto p = filters_.position, r = filters_.rotation;
+    const auto withWindow = [](FilterKind kind) {
+        return kind >= FilterKind::Average && kind <= FilterKind::Savitzky;
+    };
+    const auto strength = [](FilterKind kind) {
+        return kind == FilterKind::Ema || kind == FilterKind::OneEuro || kind == FilterKind::Butterworth ||
+               kind == FilterKind::AlphaBeta || kind == FilterKind::Kalman;
+    };
+    enabled(WindowSize, withWindow(p) || withWindow(r));
+    const bool adjustable[] = {filters_.resample == Resample::Interpolate, filters_.resample == Resample::Predict,
+                              strength(p), strength(r), p == FilterKind::OneEuro, r == FilterKind::OneEuro};
+    for (int i = 0; i < static_cast<int>(std::size(numbers)); ++i) {
+        enabled(numbers[i].id, adjustable[i]);
+        enabled(SpinBase + i, adjustable[i]);
+    }
+    const auto describe = [](FilterKind method) {
+        const auto& text = methods[static_cast<int>(method)];
+        return std::wstring(text.title) + L"\n" + text.detail;
+    };
+    setText(FilterDetail, p == r ? describe(p) : L"位置 · " + describe(p) + L"\n\n旋转 · " + describe(r));
+    const auto& timing = temporalChoices[static_cast<int>(filters_.resample)];
+    std::wstring detail = timing.detail;
+    if (filters_.resample == Resample::Interpolate)
+        detail = L"缓冲 " + std::to_wstring(filters_.bufferMs) + L" ms。 " + detail;
+    if (filters_.resample == Resample::Predict)
+        detail = L"预测上限 " + std::to_wstring(filters_.predictionMs) + L" ms。 " + detail;
+    setText(TemporalDetail, detail);
+}
+
+void Window::saveFilters() {
+    if (filters_ == savedFilters_) return;
+    try {
+        store_.saveFilters(filters_);
+    } catch (...) {
+        loadFilters(savedFilters_);
+        layout();
+        throw;
+    }
+    savedFilters_ = filters_;
+    describeFilters();
+    tell(L"滤波设置已保存。新版驱动会自动应用。");
+}
+
+float Window::numericValue(const Numeric& field) const {
+    return field.real ? filters_.*field.real : static_cast<float>(filters_.*field.whole);
+}
+
+bool Window::commitNumber(int id) {
+    const auto found = std::find_if(std::begin(numbers), std::end(numbers), [id](const Numeric& n) { return n.id == id; });
+    if (found == std::end(numbers) || !IsWindowEnabled(item(id))) return false;
+    const auto& field = *found;
+    const auto original = numericValue(field);
+    const auto input = text(item(id));
+    const auto value = parseNumber<float>(input);
+    const auto canonical = [&](float v) { return field.real ? widen(decimal(v)) : std::to_wstring(static_cast<unsigned>(v)); };
+    if (!value || *value < field.minimum || *value > field.maximum || (field.whole && std::trunc(*value) != *value)) {
+        setText(id, canonical(original));
+        tell(L"请输入 " + canonical(field.minimum) + L" 到 " + canonical(field.maximum) +
+             (field.whole ? L" 之间的整数。" : L" 之间的数值。"));
+        return true;
+    }
+    setText(id, canonical(*value));
+    if (field.real) filters_.*field.real = *value;
+    else filters_.*field.whole = static_cast<unsigned>(*value);
+    saveFilters();
+    return true;
+}
+
+bool Window::spin(int id, const NMUPDOWN& change) {
+    if (id < SpinBase || id >= SpinBase + static_cast<int>(std::size(numbers))) return false;
+    const auto& field = numbers[id - SpinBase];
+    const auto input = parseNumber<float>(text(item(field.id)));
+    const float start = input.value_or(numericValue(field));
+    const float stepped = std::round((start / field.step + change.iDelta)) * field.step;
+    float value = std::clamp(stepped, field.minimum, field.maximum);
+    if (field.real) value = std::round(value * 10) / 10;
+    setText(field.id, widen(decimal(value)));
+    commitNumber(field.id);
+    return true;
+}
+
+void Window::changeFilter(int id) {
+    if (id == Profile) {
+        const auto choice = selection(id);
+        if (choice < 0) return;
+        if (choice < static_cast<int>(std::size(profiles))) {
+            loadFilters(profiles[choice].settings);
+            saveFilters();
+        }
+        return;
+    }
+    filters_.position = static_cast<FilterKind>(selection(Position));
+    filters_.rotation = static_cast<FilterKind>(selection(Rotation));
+    filters_.resample = static_cast<Resample>(selection(Temporal));
+    filters_.window = 3 + 2 * selection(WindowSize);
+    filters_.rejectSpikes = checked(Spikes);
+    if ((filters_.position == FilterKind::Savitzky || filters_.rotation == FilterKind::Savitzky) && filters_.window < 5) {
+        filters_.window = 5;
+        selected(WindowSize, 1);
+    }
+    saveFilters();
+}
+
+void Window::updateStatus() {
+    if (IsIconic(hwnd_)) return;
+    try {
+        showStatus(store_.status());
+    } catch (const Error&) {
+        showStatus({});
+    }
+}
+
+void Window::showStatus(const Status& status) {
+    const bool previousAccent = activeTracking_;
+    activeTracking_ = status.state == "tracking" || status.state == "objects";
+    bool changed = setText(SummaryValue, heading(status));
+    const std::wstring metrics[] = {
+        status.filterDriver ? std::to_wstring(status.input) : L"—",
+        status.filterDriver ? std::to_wstring(status.output) : L"—",
+        status.state == "offline" ? L"—" : std::to_wstring(std::popcount(status.roles) + status.objects),
+    };
+    for (int i = 0; i < static_cast<int>(std::size(metrics)); ++i) {
+        const auto item = this->item(SummaryValue + 1 + i);
+        const auto oldText = text(item);
+        if (oldText != metrics[i]) {
+            SetWindowTextW(item, metrics[i].c_str());
+            changed |= oldText.size() != metrics[i].size();
+        }
+    }
+    changed |= setText(TrackingDetail, trackingSummary(status)) && page_ == Tracking;
+    changed |= setText(DriverDetail, status.state != "offline" && !status.lanDriver ?
+        L"SteamVR 正在使用旧版驱动。请注册新版驱动并重启 SteamVR，以使用 IP 和端口连接。" :
+        L"安装或切换驱动后重启 SteamVR。日常串流可关闭本控制台。") && page_ == Connection;
+    if (changed) layout();
+    if (previousAccent != activeTracking_) InvalidateRect(item(SummaryValue), nullptr, TRUE);
+    const POINT sample{std::max(0, status.input), std::max(0, status.output)};
+    const bool redraw = page_ == Tracking && std::ranges::any_of(history_, [sample](const POINT& old) {
+        return sample.x != old.x || sample.y != old.y;
+    });
+    history_[nextSample_] = sample;
+    nextSample_ = (nextSample_ + 1) % history_.size();
+    if (redraw && IsWindowVisible(item(Chart))) InvalidateRect(item(Chart), nullptr, FALSE);
+}
+
+void Window::tell(const std::wstring& message) {
+    if (setText(Notice, message)) layout();
+}
+
+void Window::startRegistration(bool remove) {
+    if (registration_.valid()) return;
+    registration_ = std::async(std::launch::async, [store = store_, remove]() -> std::wstring {
+        try {
+            store.registerDriver(remove);
+            return remove ? L"驱动已移除。请重启 SteamVR。" : L"驱动已注册。请重启 SteamVR。";
+        } catch (const Error& error) {
+            return error.message;
+        } catch (...) {
+            return L"无法更新 SteamVR 驱动注册，请重试。";
+        }
+    });
+    enabled(Register, false);
+    enabled(Remove, false);
+    tell(remove ? L"正在移除驱动…" : L"正在注册驱动…");
+}
+
+void Window::checkRegistration() {
+    using namespace std::chrono_literals;
+    if (!registration_.valid() || registration_.wait_for(0s) != std::future_status::ready) return;
+    const auto result = registration_.get();
+    if (closeAfterRegistration_) {
+        DestroyWindow(hwnd_);
+        return;
+    }
+    enabled(Register, true);
+    enabled(Remove, true);
+    tell(result);
+}
+
+void Window::runAction(const std::function<void()>& command) {
+    try { command(); }
+    catch (const Error& error) { tell(error.message); }
+    catch (const std::exception&) { tell(L"操作失败。请确认控制台可以读取和写入本地设置。"); }
+}
+
+void Window::dispatch(int id, int event) {
+    if (!built_ || updating_ || closing_) return;
+    if (event == EN_KILLFOCUS) {
+        runAction([&] { commitNumber(id); });
+        return;
+    }
+    if (isCombo(id) && event == CBN_SELCHANGE) {
+        runAction([&] { changeFilter(id); });
+        return;
+    }
+    if (event != BN_CLICKED) return;
+    runAction([&] {
+        if (id >= NavTracking && id <= NavConnection) return switchPage(static_cast<Page>(id - NavTracking));
+        if (id >= RolePresetBase && id < RolePresetBase + static_cast<int>(std::size(rolePresets)))
+            return applyRoles(rolePresets[id - RolePresetBase].mask, true);
+        if (id >= RoleBase && id < RoleBase + static_cast<int>(roleNames.size())) {
+            const auto original = store_.connection().roles;
+            unsigned mask = 0;
+            for (int i = 0; i < static_cast<int>(roleNames.size()); ++i) if (checked(RoleBase + i)) mask |= 1u << i;
+            try { applyRoles(mask, true); } catch (...) { applyRoles(original, false); throw; }
+            return;
+        }
+        switch (id) {
+        case Spikes: changeFilter(id); break;
+        case OpenGuide: switchPage(Guide); break;
+        case CloseGuide: switchPage(Filtering); SetFocus(item(OpenGuide)); break;
+        case Recenter: {
+            auto config = store_.connection();
+            ++config.revision;
+            store_.saveConnection(config);
+            tell(L"已请求重新对齐。戴好头显，面朝前静止约两秒。");
+            break;
+        }
+        case SaveConnection: {
+            const auto address = trimmed(text(item(Address)));
+            const auto port = parseNumber<unsigned>(text(item(Port)));
+            if (!validAddress(address)) throw Error{L"请输入有效的局域网 IPv4 地址。"};
+            if (!port || *port < 1 || *port > 65535) throw Error{L"UDP 端口必须是 1 到 65535 之间的整数。"};
+            auto config = store_.connection();
+            store_.saveAddress(address);
+            config.port = *port;
+            store_.saveConnection(config);
+            setText(Address, address);
+            setText(Port, std::to_wstring(*port));
+            tell(L"已保存。请在头显填写同样的 IP 和端口。");
+            break;
+        }
+        case Register: startRegistration(false); break;
+        case Remove: startRegistration(true); break;
+        default: break;
+        }
+    });
+}
+
+LRESULT CALLBACK Window::route(HWND window, UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (msg == WM_NCCREATE) {
+        const auto create = reinterpret_cast<const CREATESTRUCTW*>(lparam);
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    const auto self = reinterpret_cast<Window*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    return self ? self->handle(window, msg, wparam, lparam) : DefWindowProcW(window, msg, wparam, lparam);
+}
+
+LRESULT CALLBACK Window::routeViewport(HWND window, UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (msg == WM_NCCREATE) {
+        const auto create = reinterpret_cast<const CREATESTRUCTW*>(lparam);
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    const auto self = reinterpret_cast<Window*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (self && self->view_ == window) return self->viewportMessage(msg, wparam, lparam);
+    return DefWindowProcW(window, msg, wparam, lparam);
+}
+
+LRESULT CALLBACK Window::inputProc(HWND window, UINT msg, WPARAM wparam, LPARAM lparam,
+                                  UINT_PTR id, DWORD_PTR data) {
+    auto& app = *reinterpret_cast<Window*>(data);
+    const int controlId = static_cast<int>(id);
+    if (msg == WM_NCDESTROY) RemoveWindowSubclass(window, inputProc, id);
+    if (msg == WM_SETFOCUS && app.built_) app.ensureVisible(app.controls_.at(controlId));
+    if (msg == WM_MOUSEWHEEL && (!isCombo(controlId) || !SendMessageW(window, CB_GETDROPPEDSTATE, 0, 0))) {
+        return SendMessageW(app.view_, msg, wparam, lparam);
+    }
+    const bool editEnter = controlId == Address || controlId == Port ||
+        std::ranges::any_of(numbers, [controlId](const Numeric& number) { return controlId == number.id; });
+    if (editEnter && msg == WM_GETDLGCODE && lparam &&
+        reinterpret_cast<MSG*>(lparam)->wParam == VK_RETURN)
+        return DefSubclassProc(window, msg, wparam, lparam) | DLGC_WANTMESSAGE;
+    if (editEnter && msg == WM_KEYDOWN && wparam == VK_RETURN) {
+        if (controlId == Port || controlId == Address) app.dispatch(SaveConnection, BN_CLICKED);
+        else app.runAction([&] { app.commitNumber(controlId); });
+        return 0;
+    }
+    if (editEnter && msg == WM_CHAR && wparam == L'\r') return 0;
+    return DefSubclassProc(window, msg, wparam, lparam);
+}
+
+LRESULT Window::handle(HWND window, UINT msg, WPARAM wparam, LPARAM lparam) {
+    switch (msg) {
+    case WM_SIZE:
+        layout();
+        return 0;
+    case WM_GETMINMAXINFO: {
+        const auto info = reinterpret_cast<MINMAXINFO*>(lparam);
+        const UINT dpi = GetDpiForWindow(window);
+        RECT minimum{0, 0, MulDiv(500, dpi ? dpi : 96, 96), MulDiv(375, dpi ? dpi : 96, 96)};
+        AdjustWindowRectExForDpi(&minimum, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, FALSE,
+            WS_EX_CONTROLPARENT, dpi ? dpi : 96);
+        MONITORINFO monitor{sizeof(MONITORINFO)};
+        if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) {
+            info->ptMinTrackSize.x = std::min(minimum.right - minimum.left, monitor.rcWork.right - monitor.rcWork.left);
+            info->ptMinTrackSize.y = std::min(minimum.bottom - minimum.top, monitor.rcWork.bottom - monitor.rcWork.top);
+        }
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        const UINT next = LOWORD(wparam);
+        if (!next || !built_) return 0;
+        scroll_ = MulDiv(scroll_, next, dpi_);
+        dpi_ = next;
+        setFonts();
+        const auto rect = reinterpret_cast<const RECT*>(lparam);
+        SetWindowPos(hwnd_, nullptr, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        layout();
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC:
+        SetTextColor(reinterpret_cast<HDC>(wparam), muted);
+        SetBkColor(reinterpret_cast<HDC>(wparam), paper);
+        if (GetDlgCtrlID(reinterpret_cast<HWND>(lparam)) == Title) SetTextColor(reinterpret_cast<HDC>(wparam), ink);
+        return reinterpret_cast<LRESULT>(paperBrush_);
+    case WM_COMMAND:
+        if (lparam) dispatch(LOWORD(wparam), HIWORD(wparam));
+        return 0;
+    case WM_MOUSEWHEEL:
+        if (view_) return SendMessageW(view_, msg, wparam, lparam);
+        break;
+    case WM_TIMER:
+        checkRegistration();
+        if (IsWindow(window)) updateStatus();
+        return 0;
+    case WM_CLOSE:
+        if (registration_.valid()) {
+            closeAfterRegistration_ = true;
+            tell(L"SteamVR 驱动操作完成后将关闭窗口。");
+            return 0;
+        }
+        if (const auto focus = GetFocus(); focus && IsChild(hwnd_, focus))
+            runAction([&] { commitNumber(GetDlgCtrlID(focus)); });
+        closing_ = true;
+        DestroyWindow(window);
+        return 0;
+    case WM_DESTROY:
+        KillTimer(window, 1);
+        PostQuitMessage(0);
+        return 0;
+    default: break;
+    }
+    return DefWindowProcW(window, msg, wparam, lparam);
+}
+
+LRESULT Window::viewportMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
+    switch (msg) {
+    case WM_PAINT: paintViewport(); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_MOUSEWHEEL: {
+        UINT lines = 3;
+        SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+        RECT rect{};
+        GetClientRect(view_, &rect);
+        wheelDelta_ += GET_WHEEL_DELTA_WPARAM(wparam);
+        const int ticks = wheelDelta_ / WHEEL_DELTA;
+        wheelDelta_ %= WHEEL_DELTA;
+        const int distance = lines == WHEEL_PAGESCROLL ? rect.bottom : px(18) * static_cast<int>(lines);
+        if (ticks) scrollTo(scroll_ - ticks * distance);
+        return 0;
+    }
+    case WM_VSCROLL: {
+        if (lparam) return 0;
+        SCROLLINFO scroll{sizeof(SCROLLINFO), SIF_ALL};
+        GetScrollInfo(view_, SB_VERT, &scroll);
+        int next = scroll_;
+        switch (LOWORD(wparam)) {
+        case SB_LINEUP: next -= px(22); break;
+        case SB_LINEDOWN: next += px(22); break;
+        case SB_PAGEUP: next -= scroll.nPage; break;
+        case SB_PAGEDOWN: next += scroll.nPage; break;
+        case SB_THUMBTRACK: case SB_THUMBPOSITION: next = scroll.nTrackPos; break;
+        case SB_TOP: next = 0; break;
+        case SB_BOTTOM: next = documentHeight_; break;
+        default: return 0;
+        }
+        scrollTo(next);
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC: {
+        const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lparam));
+        const auto entry = controls_.find(id);
+        if (entry == controls_.end()) break;
+        const auto tone = entry->second.tone;
+        const auto dc = reinterpret_cast<HDC>(wparam);
+        SetTextColor(dc, id == SummaryValue && activeTracking_ ? teal : tone == Tone::Secondary ? muted : ink);
+        SetBkColor(dc, white);
+        return reinterpret_cast<LRESULT>(GetStockObject(WHITE_BRUSH));
+    }
+    case WM_COMMAND:
+        if (lparam) dispatch(LOWORD(wparam), HIWORD(wparam));
+        return 0;
+    case WM_NOTIFY: {
+        const auto header = reinterpret_cast<const NMHDR*>(lparam);
+        if (header->code == UDN_DELTAPOS) {
+            if (!updating_ && !closing_)
+                runAction([&] { spin(static_cast<int>(header->idFrom), *reinterpret_cast<const NMUPDOWN*>(lparam)); });
+            return TRUE;
+        }
+        break;
+    }
+    case WM_DRAWITEM:
+        if (wparam == Chart) {
+            drawChart(*reinterpret_cast<const DRAWITEMSTRUCT*>(lparam));
+            return TRUE;
+        }
+        break;
+    default: break;
+    }
+    return DefWindowProcW(view_, msg, wparam, lparam);
+}
+
+void Window::capture(const fs::path& file) {
+    RECT rect{};
+    GetWindowRect(hwnd_, &rect);
+    const int width = rect.right - rect.left, height = rect.bottom - rect.top;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    info.bmiHeader.biSizeImage = width * height * 4;
+    void* pixels = nullptr;
+    const auto dc = CreateCompatibleDC(nullptr);
+    const auto bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    if (!bitmap) { DeleteDC(dc); throw Error{L"无法创建布局验证截图。"}; }
+    const auto old = SelectObject(dc, bitmap);
+    const auto success = PrintWindow(hwnd_, dc, 0);
+    std::ofstream output(file, std::ios::binary);
+    BITMAPFILEHEADER header{};
+    header.bfType = 0x4d42;
+    header.bfOffBits = sizeof(header) + sizeof(info.bmiHeader);
+    header.bfSize = header.bfOffBits + info.bmiHeader.biSizeImage;
+    output.write(reinterpret_cast<const char*>(&header), sizeof(header));
+    output.write(reinterpret_cast<const char*>(&info.bmiHeader), sizeof(info.bmiHeader));
+    output.write(static_cast<const char*>(pixels), info.bmiHeader.biSizeImage);
+    SelectObject(dc, old);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    if (!success || !output) throw Error{L"无法保存布局验证截图。"};
+}
+
+void Window::verify(const fs::path& output) {
+    const auto require = [](bool condition, const std::wstring& message) {
+        if (!condition) throw Error{message};
+    };
+    const auto initial = store_.connection();
+    require(initial.roles == 31 && initial.port == 49601 && initial.revision == 6,
+            L"Legacy port, roles, or alignment revision did not migrate.");
+    dispatch(RolePresetBase + 4, BN_CLICKED);
+    require(store_.connection().roles == pico::roleMask && checked(RoleBase + 13), L"Role preset did not round-trip.");
+    checked(RoleBase + 13, false);
+    dispatch(RoleBase + 13, BN_CLICKED);
+    require(store_.connection().roles == (pico::roleMask ^ (1u << 13)), L"Individual role did not round-trip.");
+    dispatch(Recenter, BN_CLICKED);
+    require(store_.connection().revision == initial.revision + 1, L"Alignment revision did not save.");
+    switchPage(Filtering);
+    require(SendMessageW(item(Profile), CB_GETCOUNT, 0, 0) == static_cast<LRESULT>(std::size(profiles) + 1),
+            L"Preset menu is incomplete.");
+    for (int i = 0; i < static_cast<int>(std::size(profiles)); ++i) {
+        selected(Profile, i);
+        dispatch(Profile, CBN_SELCHANGE);
+        const auto persisted = store_.filters();
+        require(persisted == profiles[i].settings, L"Preset did not save: " + std::wstring(profiles[i].name));
+        loadFilters(persisted);
+        require(selection(Profile) == i && choiceText(item(Profile), i) == profiles[i].name,
+                L"Preset did not reload into the menu.");
+    }
+    const auto off = store_.filters();
+    require(choiceText(item(Profile), selection(Profile)) == L"关闭" &&
+            off.position == FilterKind::Raw && off.rotation == FilterKind::Raw &&
+            off.resample == Resample::Direct && !off.rejectSpikes &&
+            !IsWindowEnabled(item(Buffer)) && !IsWindowEnabled(item(Prediction)),
+            L"Off preset did not bypass pose processing.");
+    selected(Profile, 3);
+    dispatch(Profile, CBN_SELCHANGE);
+    setText(Buffer, L"36");
+    dispatch(Buffer, EN_KILLFOCUS);
+    require(store_.filters().bufferMs == 36 && selection(Profile) == static_cast<int>(std::size(profiles)),
+            L"Custom buffer edit was not saved.");
+    setText(Buffer, L"36.5");
+    dispatch(Buffer, EN_KILLFOCUS);
+    require(text(item(Buffer)) == L"36" && store_.filters().bufferMs == 36, L"Numeric edit accepted a fractional buffer.");
+    NMUPDOWN up{{item(SpinBase), SpinBase, UDN_DELTAPOS}, 500, 1};
+    SendMessageW(view_, WM_NOTIFY, SpinBase, reinterpret_cast<LPARAM>(&up));
+    require(store_.filters().bufferMs == 37, L"Up-down edit was not saved.");
+    selected(Position, 7);
+    dispatch(Position, CBN_SELCHANGE);
+    require(store_.filters().window == 5 && store_.filters().position == FilterKind::Savitzky,
+            L"Savitzky-Golay did not select a valid window.");
+    selected(Rotation, 9);
+    dispatch(Rotation, CBN_SELCHANGE);
+    setText(Address, L"192.168.255.255");
+    setText(Port, L"65535");
+    require(validAddress(text(item(Address))) && !validAddress(L"127.0.0.1") &&
+            parseNumber<unsigned>(text(item(Port))) == 65535u, L"Address/port validation failed.");
+    switchPage(Connection);
+    dispatch(SaveConnection, BN_CLICKED);
+    require(store_.address() == text(item(Address)) && store_.connection().port == 65535u,
+            L"IP and port settings did not round-trip.");
+    pico::ConnectionSettings legacy;
+    pico::Key legacyKey{};
+    require(pico::readConnectionSettings(store_.root / pico::legacySettingsFile, legacy, &legacyKey) &&
+            legacy.port == initial.port && legacy.roles == initial.roles && legacy.revision == initial.revision,
+            L"Legacy recovery settings changed.");
+    auto status = Status{"xr_error", pico::roleMask, -123456, -1, 4, 240, 120, false};
+    showStatus(status);
+    tell(L"更换地址、端口或电脑时，在头显 Bridge 的「修改电脑连接」中填写新的 IP 和端口。"
+         L"在 SteamVR 的「管理追踪器」里分配游戏角色。");
+    const auto checkLayout = [&](UINT dpi, int wide, int tall) {
+        scroll_ = 0;
+        dpi_ = dpi;
+        setFonts();
+        RECT frame{0, 0, px(wide), px(tall)};
+        AdjustWindowRectExForDpi(&frame, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, FALSE,
+                                 WS_EX_CONTROLPARENT, GetDpiForWindow(hwnd_));
+        SetWindowPos(hwnd_, nullptr, 0, 0, frame.right - frame.left, frame.bottom - frame.top,
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        for (const auto page : {Tracking, Filtering, Connection, Guide}) {
+            switchPage(page);
+            scrollTo(0);
+            RECT viewport{}, root{};
+            GetClientRect(view_, &viewport);
+            GetClientRect(hwnd_, &root);
+            measure_ = GetDC(hwnd_);
+            for (const auto& [id, control] : controls_) {
+                const auto note = std::to_wstring(dpi) + L" DPI, width " + std::to_wstring(wide) + L", control " +
+                    std::to_wstring(id) + L" " + text(control.hwnd);
+                const bool expected = control.group == page || control.group == Summary || control.group == Root;
+                if (!control.placed) {
+                    require((!expected || id == Notice) && !IsWindowVisible(control.hwnd), L"Hidden control: " + note);
+                    continue;
+                }
+                require(expected && IsWindowVisible(control.hwnd), L"Unexpected control: " + note);
+                const auto& rect = control.rect;
+                const auto& container = control.group == Root ? root : viewport;
+                require(rect.left >= 0 && rect.right <= container.right && rect.top >= 0 &&
+                    rect.bottom <= (control.group == Root ? root.bottom : documentHeight_), L"Bounds: " + note);
+                wchar_t kind[24]{};
+                GetClassNameW(control.hwnd, kind, static_cast<int>(std::size(kind)));
+                const auto width = rect.right - rect.left, height = rect.bottom - rect.top;
+                if (std::wstring_view(kind) == WC_STATICW && id != Chart)
+                    require(height >= labelHeight(id, width), L"Clipped label: " + note);
+                if (std::wstring_view(kind) == WC_BUTTONW) {
+                    const bool check = (GetWindowLongPtrW(control.hwnd, GWL_STYLE) & BS_TYPEMASK) == BS_AUTOCHECKBOX;
+                    require(width >= textWidth(id, text(item(id))) + px(check ? 23 : 14) &&
+                        height >= lineHeight(control.face) + px(4), L"Clipped button: " + note);
+                }
+                if (isCombo(id)) {
+                    COMBOBOXINFO info{sizeof(COMBOBOXINFO)};
+                    GetComboBoxInfo(control.hwnd, &info);
+                    const auto count = SendMessageW(control.hwnd, CB_GETCOUNT, 0, 0);
+                    for (int i = 0; i < count; ++i)
+                        require(info.rcItem.right - info.rcItem.left >= textWidth(id, choiceText(control.hwnd, i)) + px(4),
+                                L"Clipped selection: " + note);
+                    require(info.rcItem.bottom - info.rcItem.top >= lineHeight(control.face),
+                            L"Clipped selected row: " + note);
+                }
+                if ((GetWindowLongPtrW(control.hwnd, GWL_STYLE) & WS_TABSTOP) && control.group != Root) {
+                    ensureVisible(control);
+                    RECT actual{};
+                    GetWindowRect(control.hwnd, &actual);
+                    MapWindowPoints(HWND_DESKTOP, view_, reinterpret_cast<POINT*>(&actual), 2);
+                    require(actual.left >= 0 && actual.right <= viewport.right && actual.top >= 0 &&
+                        actual.bottom <= viewport.bottom, L"Control could not be reached: " + note);
+                }
+            }
+            ReleaseDC(hwnd_, measure_);
+            measure_ = nullptr;
+            if (documentHeight_ > viewport.bottom) {
+                scrollTo(documentHeight_);
+                require(scroll_ > 0 && scroll_ + viewport.bottom == documentHeight_, L"Document end not reachable.");
+            }
+        }
+    };
+    const auto nativeDpi = dpi_;
+    checkLayout(nativeDpi, 1032, 735);
+    checkLayout(nativeDpi, 520, 400);
+    for (const auto dpi : {96u, 120u, 144u, 168u, 192u, 240u}) {
+        for (const auto& [width, height] : {std::pair{1032, 735}, std::pair{620, 470}, std::pair{520, 400}}) {
+            checkLayout(dpi, width, height);
+            if (dpi == 96 && width == 1032) {
+                switchPage(Filtering);
+                capture(output / L"filter-wide.bmp");
+            }
+            if (dpi == 192 && width == 520) {
+                switchPage(Filtering);
+                scrollTo(controls_.at(FilterTitle).rect.top - px(12));
+                capture(output / L"filter-compact-200.bmp");
+            }
+        }
+    }
+    std::ofstream(output / L"verified.txt") << "OK. Native DPI " << nativeDpi << ", 80 page layouts.\n";
+}
+
+int run(HINSTANCE module, int show) {
+    int count = 0;
+    auto** argv = CommandLineToArgvW(GetCommandLineW(), &count);
+    fs::path verification;
+    if (argv && count == 3 && std::wstring_view(argv[1]) == L"--verify") verification = argv[2];
+    LocalFree(argv);
+    try {
+        INITCOMMONCONTROLSEX common{sizeof(common), ICC_STANDARD_CLASSES | ICC_UPDOWN_CLASS};
+        if (!InitCommonControlsEx(&common)) throw Error{L"无法加载 Windows 通用控件。"};
+        if (!verification.empty()) {
+            const auto state = verification / L"state";
+            fs::create_directories(state);
+            std::ofstream(state / pico::legacySettingsFile) << "49601\n0123456789abcdef0123456789abcdef\n31\n6\n";
+            Window test(module, {state, verification / L"driver", verification / L"openvrpaths.vrpath"}, true);
+            test.create(SW_SHOWNOACTIVATE);
+            test.verify(verification);
+            return 0;
+        }
+        const auto mutex = CreateMutexW(nullptr, FALSE, L"Local\\PicoMotionBridgeGui");
+        if (!mutex) throw Error{L"无法启动 PICO Motion Bridge。"};
+        const bool duplicate = GetLastError() == ERROR_ALREADY_EXISTS;
+        const std::unique_ptr<void, decltype(&CloseHandle)> lock(mutex, CloseHandle);
+        if (duplicate) {
+            if (const auto existing = FindWindowW(windowClass, nullptr)) {
+                ShowWindow(existing, SW_RESTORE);
+                SetForegroundWindow(existing);
+            } else {
+                MessageBoxW(nullptr, L"控制台已在运行。", L"PICO Motion Bridge", MB_OK | MB_ICONINFORMATION);
+            }
+            return 0;
+        }
+        Window app(module, Store::installed(), false);
+        app.create(show);
+        MSG message{};
+        while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+            if (app.dialogMessage(message)) continue;
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        return static_cast<int>(message.wParam);
+    } catch (...) {
+        std::wstring message = L"无法启动 PICO Motion Bridge。";
+        try { throw; }
+        catch (const Error& error) { message = error.message; }
+        catch (const std::exception& error) { message += L"\n" + widen(error.what()); }
+        catch (...) {}
+        if (verification.empty()) {
+            MessageBoxW(nullptr, message.c_str(), L"PICO Motion Bridge", MB_OK | MB_ICONERROR);
+        } else {
+            fs::create_directories(verification);
+            const auto bytes = WideCharToMultiByte(CP_UTF8, 0, message.c_str(), -1, nullptr, 0, nullptr, nullptr);
+            std::string utf8(static_cast<size_t>(bytes), '\0');
+            if (bytes) {
+                WideCharToMultiByte(CP_UTF8, 0, message.c_str(), -1, utf8.data(), bytes, nullptr, nullptr);
+                utf8.pop_back();
+            }
+            std::ofstream(verification / L"error.txt") << utf8;
+        }
+        return 1;
+    }
+}
+}
+}
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
+    return bridge::run(instance, show);
+}
