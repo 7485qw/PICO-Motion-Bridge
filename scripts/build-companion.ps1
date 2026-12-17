@@ -82,8 +82,8 @@ Run $zipalign @('-c','-P','16','4',"$work/signed.apk")
 $desktop = "$dist/Windows"
 & "$PSScriptRoot/build-driver.ps1" -Destination "$desktop/driver" -VcVars $VcVars
 & "$PSScriptRoot/build-pc.ps1" -Destination $desktop -VcVars $VcVars -Verify:$Verify
-Copy-Item 'pc/使用说明.md' "$desktop/"
-Copy-Item 'companion/使用说明.md' "$dist/"
+Copy-Item 'pc/使用说明.md', 'pc/USER_GUIDE.en.md' "$desktop/"
+Copy-Item 'companion/使用说明.md', 'companion/USER_GUIDE.en.md' "$dist/"
 Copy-Item third_party/LICENSE-OpenXR.txt "$dist/"
 Copy-Item LICENSE, THIRD_PARTY_NOTICES.md "$dist/"
 Copy-Item "$work/signed.apk" "$dist/PICO-Motion-Bridge.apk"

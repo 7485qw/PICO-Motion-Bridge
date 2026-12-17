@@ -8,6 +8,7 @@
 #include <winrt/Windows.Data.Json.h>
 
 #include "bridge_store.hpp"
+#include "localization.hpp"
 
 #include <charconv>
 #include <memory>
@@ -30,7 +31,7 @@ std::string randomHex() {
     pico::Key bytes{};
     if (BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(bytes.size()),
                         BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
-        throw Error{L"无法生成临时文件名。"};
+        throw Error{tr(L"Could not generate a temporary filename.", L"无法生成临时文件名。")};
     const char hex[] = "0123456789abcdef";
     std::string result;
     for (auto byte : bytes) {
@@ -45,17 +46,17 @@ std::string read(const fs::path& path, FILETIME* time = nullptr) {
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         if (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND) return {};
-        throw Error{L"无法读取 " + path.filename().wstring() + L"。"};
+        throw Error{tr(L"Could not read ", L"无法读取 ") + path.filename().wstring() + tr(L".", L"。")};
     }
     const Handle handle(file);
     if (time && !GetFileTime(file, nullptr, nullptr, time)) return {};
     LARGE_INTEGER size{};
     if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || size.QuadPart > 2 * 1024 * 1024)
-        throw Error{L"文件无法读取或超出大小限制：" + path.filename().wstring()};
+        throw Error{tr(L"File could not be read or exceeds the size limit: ", L"文件无法读取或超出大小限制：") + path.filename().wstring()};
     std::string data(static_cast<size_t>(size.QuadPart), '\0');
     DWORD count = 0;
     if (!ReadFile(file, data.data(), static_cast<DWORD>(data.size()), &count, nullptr))
-        throw Error{L"无法读取 " + path.filename().wstring() + L"。"};
+        throw Error{tr(L"Could not read ", L"无法读取 ") + path.filename().wstring() + tr(L".", L"。")};
     data.resize(count);
     if (data.starts_with("\xef\xbb\xbf")) data.erase(0, 3);
     return data;
@@ -67,7 +68,7 @@ void atomicWrite(const fs::path& path, const std::string& text) {
     temp += L"." + widen(randomHex()) + L".tmp";
     const HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                                     FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) throw Error{L"无法保存 " + path.filename().wstring() + L"。"};
+    if (file == INVALID_HANDLE_VALUE) throw Error{tr(L"Could not save ", L"无法保存 ") + path.filename().wstring() + tr(L".", L"。")};
     DWORD written = 0;
     bool ok = WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) &&
         written == text.size();
@@ -79,7 +80,7 @@ void atomicWrite(const fs::path& path, const std::string& text) {
         Sleep(10);
     }
     DeleteFileW(temp.c_str());
-    throw Error{L"无法保存 " + path.filename().wstring() + L"。"};
+    throw Error{tr(L"Could not save ", L"无法保存 ") + path.filename().wstring() + tr(L".", L"。")};
 }
 
 std::string trim(std::string value) {
@@ -111,7 +112,7 @@ uint64_t ticks(FILETIME time) {
 fs::path executableDirectory() {
     std::wstring path(32768, L'\0');
     const auto size = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-    if (!size || size >= path.size()) throw Error{L"无法定位控制台目录。"};
+    if (!size || size >= path.size()) throw Error{tr(L"Could not find the console directory.", L"无法定位控制台目录。")};
     path.resize(size);
     return fs::path(path).parent_path();
 }
@@ -167,7 +168,7 @@ void runRegistration(const fs::path& program, std::wstring_view verb, const fs::
     // Windows file names cannot contain quotes. A terminal backslash would escape the closing quote.
     auto directory = path.wstring();
     if (directory.find(L'"') != directory.npos)
-        throw Error{L"驱动目录无效。"};
+        throw Error{tr(L"The driver directory is invalid.", L"驱动目录无效。")};
     if (directory.ends_with(L'\\')) directory += L'\\';
     std::wstring command = L"\"" + program.wstring() + L"\" " + std::wstring(verb) + L" \"" + directory + L"\"";
     STARTUPINFOW start{};
@@ -175,16 +176,16 @@ void runRegistration(const fs::path& program, std::wstring_view verb, const fs::
     PROCESS_INFORMATION result{};
     if (!CreateProcessW(program.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
                         nullptr, nullptr, &start, &result))
-        throw Error{L"无法启动 SteamVR 注册工具。"};
+        throw Error{tr(L"Could not start the SteamVR registration tool.", L"无法启动 SteamVR 注册工具。")};
     const Handle process(result.hProcess), thread(result.hThread);
     if (WaitForSingleObject(process.get(), 8000) != WAIT_OBJECT_0) {
         TerminateProcess(process.get(), 1);
         WaitForSingleObject(process.get(), 1000);
-        throw Error{L"SteamVR 注册工具超时，请稍后重试。"};
+        throw Error{tr(L"The SteamVR registration tool timed out. Try again.", L"SteamVR 注册工具超时，请稍后重试。")};
     }
     DWORD exitCode = 0;
     if (!GetExitCodeProcess(process.get(), &exitCode) || exitCode != 0)
-        throw Error{L"SteamVR 注册工具返回错误 " + std::to_wstring(exitCode) + L"。"};
+        throw Error{tr(L"The SteamVR registration tool returned error ", L"SteamVR 注册工具返回错误 ") + std::to_wstring(exitCode) + tr(L".", L"。")};
 }
 }
 
@@ -207,7 +208,7 @@ std::string decimal(float value) {
 Store Store::installed() {
     PWSTR directory = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &directory)))
-        throw Error{L"无法定位当前用户的本地数据目录。"};
+        throw Error{tr(L"Could not find the user's local data directory.", L"无法定位当前用户的本地数据目录。")};
     const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> storage(directory, CoTaskMemFree);
     const fs::path local(directory);
     return {local / L"PicoSteamLink", executableDirectory() / L"driver", local / L"openvr/openvrpaths.vrpath"};
@@ -217,7 +218,7 @@ pico::ConnectionSettings Store::connection() const {
     pico::ConnectionSettings config;
     const auto path = root / pico::lanSettingsFile;
     if (pico::readConnectionSettings(path, config)) return config;
-    if (fs::exists(path)) throw Error{L"电脑连接设置无法读取：" + path.wstring()};
+    if (fs::exists(path)) throw Error{tr(L"Could not read PC connection settings: ", L"电脑连接设置无法读取：") + path.wstring()};
     pico::Key previousKey{};
     pico::readConnectionSettings(root / pico::legacySettingsFile, config, &previousKey);
     saveConnection(config);
@@ -294,10 +295,18 @@ std::wstring Store::address() const {
 }
 
 void Store::saveAddress(const std::wstring& address) const {
-    if (!validAddress(address)) throw Error{L"请输入有效的局域网 IPv4 地址。"};
+    if (!validAddress(address)) throw Error{tr(L"Enter a valid LAN IPv4 address.", L"请输入有效的局域网 IPv4 地址。")};
     std::string ascii;
     for (const auto ch : address) ascii += static_cast<char>(ch);
     atomicWrite(root / L"address.txt", ascii + "\n");
+}
+
+std::string Store::language() const {
+    return trim(read(root / L"language.txt"));
+}
+
+void Store::saveLanguage(std::string_view language) const {
+    atomicWrite(root / L"language.txt", std::string(language) + "\n");
 }
 
 void Store::registerDriver(bool remove) const {
@@ -305,11 +314,11 @@ void Store::registerDriver(bool remove) const {
     struct Apartment { ~Apartment() { winrt::uninit_apartment(); } } apartment;
     // Keep the parser local to this COM apartment. Registration workers can start and stop repeatedly.
     const auto parser = winrt::try_get_activation_factory<JsonObject, IJsonObjectStatics>();
-    if (!parser) throw Error{L"无法加载 Windows 的 JSON 解析组件。"};
+    if (!parser) throw Error{tr(L"Could not load the Windows JSON parser.", L"无法加载 Windows 的 JSON 解析组件。")};
     JsonObject json{nullptr};
     const auto configured = read(vrPaths);
     if (!configured.empty() && !parser.TryParse(widen(configured), json))
-        throw Error{L"SteamVR 路径配置无法读取。请先启动一次 SteamVR。"};
+        throw Error{tr(L"Could not read the SteamVR paths. Start SteamVR once, then try again.", L"SteamVR 路径配置无法读取。请先启动一次 SteamVR。")};
     auto runtimes = jsonPaths(json, L"runtime");
     const auto installed = runtimeRegistry();
     if (!installed.empty()) runtimes.push_back(installed);
@@ -321,7 +330,7 @@ void Store::registerDriver(bool remove) const {
             break;
         }
     }
-    if (utility.empty()) throw Error{L"找不到 SteamVR。请先启动 SteamVR 一次。"};
+    if (utility.empty()) throw Error{tr(L"SteamVR was not found. Start SteamVR once, then try again.", L"找不到 SteamVR。请先启动 SteamVR 一次。")};
     const auto external = jsonPaths(json, L"external_drivers");
     const auto already = std::ranges::any_of(external, [&](const auto& entry) { return samePath(entry, driver); });
     if (remove) {
@@ -329,7 +338,7 @@ void Store::registerDriver(bool remove) const {
         return;
     }
     if (!fs::is_regular_file(driver / L"bin/win64/driver_pico_steamlink.dll"))
-        throw Error{L"请完整解压安装包。找不到 SteamVR 驱动 DLL。"};
+        throw Error{tr(L"SteamVR driver DLL missing. Extract the full release ZIP.", L"请完整解压安装包。找不到 SteamVR 驱动 DLL。")};
     std::vector<const fs::path*> removed;
     removed.reserve(external.size());
     try {
@@ -345,7 +354,7 @@ void Store::registerDriver(bool remove) const {
             try { runRegistration(utility, L"adddriver", *entry); }
             catch (const Error&) { restored = false; }
         }
-        if (!restored) throw Error{L"驱动注册失败，且有旧注册项未能恢复。请检查 SteamVR 的加载项。"};
+        if (!restored) throw Error{tr(L"Driver registration failed and a previous registration could not be restored. Check SteamVR add-ons.", L"驱动注册失败，且有旧注册项未能恢复。请检查 SteamVR 的加载项。")};
         throw;
     }
 }

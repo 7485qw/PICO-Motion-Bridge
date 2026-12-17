@@ -1,5 +1,7 @@
 # 从源码构建
 
+[English build instructions](BUILDING.en.md)
+
 用 Windows x64、PowerShell 7、Visual Studio 2022 C++ 工具链和 Windows SDK 构建。头显端另外需要 JDK（建议 17 或 21）、Python 3、Android SDK `platforms;android-35`、`build-tools;35.0.0`、`ndk;28.2.13676358`（r28c）。
 
 ## Windows 控制台和驱动
@@ -26,9 +28,9 @@ if ((Get-FileHash -LiteralPath $aar).Hash -ne '8495A9CB5F792D53EFFBEE25825557227
 ./scripts/build-companion.ps1 -Ndk "$sdk/ndk/28.2.13676358" `
   -BuildTools "$sdk/build-tools/35.0.0" -AndroidJar "$sdk/platforms/android-35/android.jar" `
   -OpenXrAar $aar -Verify
-./scripts/package-release.ps1 -Source dist/MotionBridge-LAN -Output dist/PICO-Motion-Bridge-v1.3.0.zip
+./scripts/package-release.ps1 -Source dist/MotionBridge-LAN -Output dist/PICO-Motion-Bridge-v1.3.1.zip
 ```
 
-构建脚本会使用 `%LOCALAPPDATA%/PicoSteamLink` 下现有的 APK 签名，或在首次构建时生成本地签名。可用 `-SigningDirectory` 为开发指定单独的目录。要覆盖安装，Android 要求两次构建使用相同签名。保留签名证书和口令文件供以后升级。
+构建脚本会使用 `%LOCALAPPDATA%/PicoSteamLink` 下现有的 APK 签名，或在首次构建时生成本地签名。可用 `-SigningDirectory` 为开发指定单独的目录。Android 覆盖安装要求两次构建使用相同的签名。保留签名密钥库和口令文件供以后升级。
 
 默认生成通用 APK。仅在构建本地专用包时使用 `-Address` 和 `-Port` 预填地址和端口。

@@ -36,7 +36,8 @@ enum Id : int {
     BufferLabel, Buffer, PredictionLabel, Prediction,
     NetworkTitle = 230, AddressLabel, Address, PortLabel, Port, SaveConnection, NetworkDetail,
     DriverTitle, Register, Remove, DriverDetail,
-    SpinBase = 310, GuideTitle = 330, CloseGuide, GuideEntry = 340
+    SpinBase = 310, GuideTitle = 330, CloseGuide, GuideEntry = 340,
+    LanguageSystem = 500, LanguageEnglish, LanguageChinese
 };
 
 struct Numeric {
@@ -91,33 +92,33 @@ std::optional<T> parseNumber(const std::wstring& value) {
 }
 
 std::wstring heading(const Status& status) {
-    constexpr std::pair<std::string_view, std::wstring_view> headings[] = {
-        {"tracking", L"身体追踪中"}, {"objects", L"物体追踪中"}, {"alignment", L"正在对齐"},
-        {"steamlink", L"等待 Steam Link"}, {"head_pose", L"等待头显姿态"}, {"socket", L"端口打开失败"},
-        {"pico_calibration", L"请在头显校准"}, {"body_lost", L"等待身体姿态"}, {"paused", L"等待 OpenXR"},
-        {"no_roles", L"等待已启用关节"}, {"object_waiting", L"等待物体姿态"},
-        {"unsupported", L"追踪接口不可用"}, {"object_unsupported", L"追踪接口不可用"},
-        {"xr_error", L"OpenXR 错误"}, {"waiting", L"等待头显"}, {"object_limit", L"等待设备注册"},
-    {"config", L"等待连接设置"},
+    const std::pair<std::string_view, std::wstring_view> headings[] = {
+        {"tracking", tr(L"Body tracking active", L"身体追踪中")}, {"objects", tr(L"Object tracking active", L"物体追踪中")}, {"alignment", tr(L"Aligning", L"正在对齐")},
+        {"steamlink", tr(L"Waiting for Steam Link", L"等待 Steam Link")}, {"head_pose", tr(L"Waiting for headset pose", L"等待头显姿态")}, {"socket", tr(L"Could not open UDP port", L"端口打开失败")},
+        {"pico_calibration", tr(L"Calibrate on the headset", L"请在头显校准")}, {"body_lost", tr(L"Waiting for body poses", L"等待身体姿态")}, {"paused", tr(L"Waiting for OpenXR", L"等待 OpenXR")},
+        {"no_roles", tr(L"Waiting for enabled joints", L"等待已启用关节")}, {"object_waiting", tr(L"Waiting for object poses", L"等待物体姿态")},
+        {"unsupported", tr(L"Tracking unavailable", L"追踪接口不可用")}, {"object_unsupported", tr(L"Tracking unavailable", L"追踪接口不可用")},
+        {"xr_error", tr(L"OpenXR error", L"OpenXR 错误")}, {"waiting", tr(L"Waiting for headset", L"等待头显")}, {"object_limit", tr(L"Waiting for tracker registration", L"等待设备注册")},
+        {"config", tr(L"Waiting for connection settings", L"等待连接设置")},
     };
     for (const auto& [key, value] : headings) if (status.state == key) return std::wstring(value);
-    return L"SteamVR 未连接";
+    return tr(L"SteamVR disconnected", L"SteamVR 未连接");
 }
 
 std::wstring trackingSummary(const Status& status) {
-    if (status.state == "offline") return L"启动 SteamVR 后，这里会显示驱动状态。";
+    if (status.state == "offline") return tr(L"Start SteamVR to see driver status.", L"启动 SteamVR 后，这里会显示驱动状态。");
     std::wstring active;
     for (size_t i = 0; i < roleNames.size(); ++i) {
         if (status.roles & (1u << i)) {
-            if (!active.empty()) active += L"、";
-            active += roleNames[i];
+            if (!active.empty()) active += tr(L", ", L"、");
+            active += roleNames[i].get();
         }
     }
-    std::wstring detail = L"实体追踪器 " + (status.physical < 0 ? L"未知" : std::to_wstring(status.physical)) +
-        L"  ·  独立物体 " + std::to_wstring(status.objects) + L"\n" +
-        (active.empty() ? L"等待身体追踪点" : active);
-    if (status.state == "xr_error") detail += L"\nOpenXR 返回值 " + std::to_wstring(status.xr);
-    if (!status.filterDriver) detail += L"\n检测到旧版驱动。要启用滤波，请在「连接与驱动」注册本版后重启 SteamVR。";
+    std::wstring detail = tr(L"Physical trackers: ", L"实体追踪器 ") + (status.physical < 0 ? tr(L"Unknown", L"未知") : std::to_wstring(status.physical)) +
+        tr(L"  ·  Tracked objects: ", L"  ·  独立物体 ") + std::to_wstring(status.objects) + L"\n" +
+        (active.empty() ? tr(L"Waiting for body tracking", L"等待身体追踪点") : active);
+    if (status.state == "xr_error") detail += tr(L"\nOpenXR result: ", L"\nOpenXR 返回值 ") + std::to_wstring(status.xr);
+    if (!status.filterDriver) detail += tr(L"\nAn older driver is loaded. To use pose filters, register the current driver under Connection & driver and restart SteamVR.", L"\n检测到旧版驱动。要启用滤波，请在「连接与驱动」注册本版后重启 SteamVR。");
     return detail;
 }
 
@@ -164,6 +165,8 @@ private:
     void edit(int id, Page page);
     void checkbox(int id, Page page, std::wstring_view value);
     void buildControls();
+    void buildLanguageMenu();
+    void changeLanguage(Language language);
     void setFonts();
 
     int px(int value) const { return MulDiv(value, static_cast<int>(dpi_), 96); }
@@ -224,6 +227,7 @@ private:
     HDC measure_ = nullptr;
     UINT dpi_ = 96;
     Page page_ = Tracking;
+    Language language_ = Language::System;
     int scroll_ = 0, documentHeight_ = 0, wheelDelta_ = 0;
     bool built_ = false, layingOut_ = false, updating_ = false, closing_ = false, closeAfterRegistration_ = false;
     bool activeTracking_ = false;
@@ -235,21 +239,24 @@ private:
 };
 
 void Window::create(int show) {
+    language_ = parseLanguage(store_.language());
+    useLanguage(language_);
     const WNDCLASSW top{CS_HREDRAW | CS_VREDRAW, route, 0, 0, module_, LoadIconW(nullptr, IDI_APPLICATION),
         LoadCursorW(nullptr, IDC_ARROW), paperBrush_, nullptr, windowClass};
     const WNDCLASSW child{0, routeViewport, 0, 0, module_, nullptr, LoadCursorW(nullptr, IDC_ARROW),
         nullptr, nullptr, viewportClass};
     if (!RegisterClassW(&top) || !RegisterClassW(&child))
-        throw Error{L"无法初始化 Windows 窗口。"};
+        throw Error{tr(L"Could not initialize the Windows classes.", L"无法初始化 Windows 窗口。")};
     hwnd_ = CreateWindowExW(WS_EX_CONTROLPARENT, windowClass, L"PICO Motion Bridge",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, testing_ ? -16000 : CW_USEDEFAULT, testing_ ? -16000 : CW_USEDEFAULT,
         1032, 735, nullptr, nullptr, module_, this);
-    if (!hwnd_) throw Error{L"无法创建 PICO Motion Bridge 窗口。"};
+    if (!hwnd_) throw Error{tr(L"Could not create the PICO Motion Bridge window.", L"无法创建 PICO Motion Bridge 窗口。")};
     dpi_ = GetDpiForWindow(hwnd_);
     view_ = CreateWindowExW(WS_EX_CONTROLPARENT, viewportClass, L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_CLIPCHILDREN,
         0, 0, 1, 1, hwnd_, nullptr, module_, this);
-    if (!view_) throw Error{L"无法创建设置区域。"};
+    if (!view_) throw Error{tr(L"Could not create the settings view.", L"无法创建设置区域。")};
 
+    buildLanguageMenu();
     buildControls();
     SetWindowPos(view_, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
     setFonts();
@@ -263,7 +270,7 @@ void Window::create(int show) {
     updateStatus();
     const DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
     RECT size{0, 0, px(1000), px(715)};
-    AdjustWindowRectExForDpi(&size, style, FALSE, WS_EX_CONTROLPARENT, dpi_);
+    AdjustWindowRectExForDpi(&size, style, TRUE, WS_EX_CONTROLPARENT, dpi_);
     MONITORINFO monitor{sizeof(MONITORINFO)};
     GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &monitor);
     const auto& area = monitor.rcWork;
@@ -279,11 +286,15 @@ void Window::create(int show) {
 
 HWND Window::add(int id, Page page, const wchar_t* kind, std::wstring_view value, DWORD style,
                  Face face, Tone tone, DWORD extended) {
+    if (const auto existing = controls_.find(id); existing != controls_.end()) {
+        if (!value.empty()) setText(id, std::wstring(value));
+        return existing->second.hwnd;
+    }
     const auto parent = page == Root ? hwnd_ : view_;
     HWND control = CreateWindowExW(extended, kind, std::wstring(value).c_str(),
         WS_CHILD | WS_CLIPSIBLINGS | style, 0, 0, 1, 1, parent,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), module_, nullptr);
-    if (!control) throw Error{L"无法创建 Windows 控件。"};
+    if (!control) throw Error{tr(L"Could not create the Windows control.", L"无法创建 Windows 控件。")};
     controls_.emplace(id, Control{control, page, face, tone});
     if (style & WS_TABSTOP)
         SetWindowSubclass(control, inputProc, static_cast<UINT_PTR>(id), reinterpret_cast<DWORD_PTR>(this));
@@ -300,6 +311,7 @@ void Window::button(int id, Page page, std::wstring_view value) {
 
 HWND Window::combo(int id, std::initializer_list<const wchar_t*> options) {
     auto control = add(id, Filtering, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL);
+    SendMessageW(control, CB_RESETCONTENT, 0, 0);
     for (auto option : options) SendMessageW(control, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(option));
     return control;
 }
@@ -315,50 +327,52 @@ void Window::checkbox(int id, Page page, std::wstring_view value) {
 
 void Window::buildControls() {
     label(Title, Root, L"PICO Motion Bridge", Face::Title);
-    label(Version, Root, L"Windows 1.3.0", Face::Small, Tone::Secondary);
-    button(NavTracking, Root, L"追踪器");
-    button(NavFilter, Root, L"滤波与插帧");
-    button(NavConnection, Root, L"连接与驱动");
+    label(Version, Root, L"Windows 1.3.1", Face::Small, Tone::Secondary);
+    button(NavTracking, Root, tr(L"Trackers", L"追踪器"));
+    button(NavFilter, Root, tr(L"Filters", L"滤波与插帧"));
+    button(NavConnection, Root, tr(L"Connection && driver", L"连接与驱动"));
     label(Notice, Root, L"", Face::Small, Tone::Secondary);
-    const wchar_t* captions[] = {L"串流状态", L"头显入包 / 秒", L"SteamVR 提交 / 秒", L"SteamVR 追踪点"};
+    const wchar_t* captions[] = {tr(L"Stream status", L"串流状态"), tr(L"Headset packets/s", L"头显入包 / 秒"), tr(L"SteamVR updates/s", L"SteamVR 提交 / 秒"), tr(L"SteamVR trackers", L"SteamVR 追踪点")};
     for (int i = 0; i < 4; ++i) {
         label(SummaryCaption + i, Summary, captions[i], Face::Small, Tone::Secondary);
-        label(SummaryValue + i, Summary, i ? L"—" : L"SteamVR 未连接", i ? Face::Metric : Face::Heading);
+        label(SummaryValue + i, Summary, i ? L"—" : tr(L"SteamVR disconnected", L"SteamVR 未连接"), i ? Face::Metric : Face::Heading);
     }
 
-    label(RoleTitle, Tracking, L"身体追踪点", Face::Heading);
-    label(RoleDetail, Tracking, L"在 SteamVR 的「管理追踪器」里分配游戏角色。", Face::Body, Tone::Secondary);
-    for (int i = 0; i < std::size(rolePresets); ++i) button(RolePresetBase + i, Tracking, rolePresets[i].label);
-    for (int i = 0; i < std::size(roleNames); ++i) checkbox(RoleBase + i, Tracking, roleNames[i]);
-    button(Recenter, Tracking, L"重新对齐 SteamVR");
-    label(ChartTitle, Tracking, L"信号监测", Face::Heading);
-    label(ChartLegend, Tracking, L"头显入包（绿） / SteamVR 提交（蓝）", Face::Small, Tone::Secondary);
-    add(Chart, Tracking, WC_STATICW, L"头显入包和 SteamVR 提交速率折线图", SS_OWNERDRAW);
+    label(RoleTitle, Tracking, tr(L"Body tracking points", L"身体追踪点"), Face::Heading);
+    label(RoleDetail, Tracking, tr(L"Assign game roles in SteamVR's Manage Trackers settings.", L"在 SteamVR 的「管理追踪器」里分配游戏角色。"), Face::Body, Tone::Secondary);
+    for (int i = 0; i < std::size(rolePresets); ++i) button(RolePresetBase + i, Tracking, rolePresets[i].label.get());
+    for (int i = 0; i < std::size(roleNames); ++i) checkbox(RoleBase + i, Tracking, roleNames[i].get());
+    button(Recenter, Tracking, tr(L"Realign SteamVR", L"重新对齐 SteamVR"));
+    label(ChartTitle, Tracking, tr(L"Signal monitor", L"信号监测"), Face::Heading);
+    label(ChartLegend, Tracking, tr(L"Headset packets (green) / SteamVR updates (blue)", L"头显入包（绿） / SteamVR 提交（蓝）"), Face::Small, Tone::Secondary);
+    add(Chart, Tracking, WC_STATICW, tr(L"Chart of headset packet and SteamVR update rates", L"头显入包和 SteamVR 提交速率折线图"), SS_OWNERDRAW);
     label(TrackingDetail, Tracking, L"", Face::Body, Tone::Secondary);
 
-    label(FilterTitle, Filtering, L"姿态滤波", Face::Heading);
-    button(OpenGuide, Filtering, L"算法怎么选");
-    label(ProfileLabel, Filtering, L"预设");
+    label(FilterTitle, Filtering, tr(L"Pose filters", L"姿态滤波"), Face::Heading);
+    button(OpenGuide, Filtering, tr(L"Filter guide", L"算法怎么选"));
+    label(ProfileLabel, Filtering, tr(L"Preset", L"预设"));
     const auto profile = combo(Profile, {});
     for (const auto& preset : profiles)
-        SendMessageW(profile, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(preset.name));
-    SendMessageW(profile, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"自定义"));
-    label(PositionLabel, Filtering, L"位置算法");
-    label(RotationLabel, Filtering, L"旋转算法");
+        SendMessageW(profile, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(preset.name.get()));
+    SendMessageW(profile, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(tr(L"Custom", L"自定义")));
+    label(PositionLabel, Filtering, tr(L"Position filter", L"位置算法"));
+    label(RotationLabel, Filtering, tr(L"Rotation filter", L"旋转算法"));
     auto fillMethods = [&](int id) {
-        auto control = add(id, Filtering, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL);
-        for (const auto& method : methods) SendMessageW(control, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(method.name));
+        auto control = combo(id, {});
+        for (const auto& method : methods) SendMessageW(control, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(method.name.get()));
     };
     fillMethods(Position);
     fillMethods(Rotation);
-    label(WindowLabel, Filtering, L"窗口长度");
-    combo(WindowSize, {L"3 帧", L"5 帧", L"7 帧"});
-    checkbox(Spikes, Filtering, L"抑制孤立跳点");
+    label(WindowLabel, Filtering, tr(L"Window size", L"窗口长度"));
+    combo(WindowSize, {tr(L"3 frames", L"3 帧"), tr(L"5 frames", L"5 帧"), tr(L"7 frames", L"7 帧")});
+    checkbox(Spikes, Filtering, tr(L"Reject isolated spikes", L"抑制孤立跳点"));
     label(FilterDetail, Filtering, L"", Face::Body, Tone::Secondary);
-    label(TimingTitle, Filtering, L"延迟与响应", Face::Heading);
-    label(TemporalLabel, Filtering, L"输出方式");
-    combo(Temporal, {temporalChoices[0].name, temporalChoices[1].name, temporalChoices[2].name});
-    constexpr const wchar_t* numericLabels[] = {L"缓冲 ms", L"预测 ms", L"位置 Hz", L"旋转 Hz", L"位置 β", L"旋转 β"};
+    label(TimingTitle, Filtering, tr(L"Latency and response", L"延迟与响应"), Face::Heading);
+    label(TemporalLabel, Filtering, tr(L"Output mode", L"输出方式"));
+    combo(Temporal, {temporalChoices[0].name.get(), temporalChoices[1].name.get(), temporalChoices[2].name.get()});
+    const wchar_t* numericLabels[] = {tr(L"Buffer (ms)", L"缓冲 ms"), tr(L"Prediction (ms)", L"预测 ms"),
+        tr(L"Position (Hz)", L"位置 Hz"), tr(L"Rotation (Hz)", L"旋转 Hz"), tr(L"Position β", L"位置 β"),
+        tr(L"Rotation β", L"旋转 β")};
     for (size_t i = 0; i < std::size(numbers); ++i) {
         const int id = numbers[i].id;
         label(id - 1, Filtering, numericLabels[i]);
@@ -370,26 +384,63 @@ void Window::buildControls() {
     }
     label(TemporalDetail, Filtering, L"", Face::Body, Tone::Secondary);
 
-    label(NetworkTitle, Connection, L"局域网连接", Face::Heading);
-    label(AddressLabel, Connection, L"电脑 IPv4");
+    label(NetworkTitle, Connection, tr(L"LAN connection", L"局域网连接"), Face::Heading);
+    label(AddressLabel, Connection, tr(L"PC IPv4 address", L"电脑 IPv4"));
     edit(Address, Connection);
-    label(PortLabel, Connection, L"UDP 端口");
+    label(PortLabel, Connection, tr(L"UDP port", L"UDP 端口"));
     edit(Port, Connection);
-    button(SaveConnection, Connection, L"保存连接设置");
-    label(NetworkDetail, Connection, L"在头显 Bridge 的「修改电脑连接」里填写上面的电脑 IPv4 和 UDP 端口。",
+    button(SaveConnection, Connection, tr(L"Save connection", L"保存连接设置"));
+    label(NetworkDetail, Connection, tr(L"Enter this PC's IPv4 address and UDP port in Edit PC connection on the headset.", L"在头显 Bridge 的「修改电脑连接」里填写上面的电脑 IPv4 和 UDP 端口。"),
           Face::Body, Tone::Secondary);
-    label(DriverTitle, Connection, L"SteamVR 驱动", Face::Heading);
-    button(Register, Connection, L"注册驱动");
-    button(Remove, Connection, L"移除驱动");
-    label(DriverDetail, Connection, L"安装或切换驱动后重启 SteamVR。日常串流可关闭本控制台。",
+    label(DriverTitle, Connection, tr(L"SteamVR driver", L"SteamVR 驱动"), Face::Heading);
+    button(Register, Connection, tr(L"Register driver", L"注册驱动"));
+    button(Remove, Connection, tr(L"Remove driver", L"移除驱动"));
+    label(DriverDetail, Connection, tr(L"Restart SteamVR after installing or switching drivers. You can close this console while streaming.", L"安装或切换驱动后重启 SteamVR。日常串流可关闭本控制台。"),
           Face::Body, Tone::Secondary);
 
-    label(GuideTitle, Guide, L"怎么选滤波和插帧", Face::Heading);
-    button(CloseGuide, Guide, L"返回滤波设置");
+    label(GuideTitle, Guide, tr(L"Choosing filters and output modes", L"怎么选滤波和插帧"), Face::Heading);
+    button(CloseGuide, Guide, tr(L"Back to filters", L"返回滤波设置"));
     for (int i = 0; i < std::size(guide); ++i) {
-        label(GuideEntry + i * 2, Guide, guide[i].title, Face::Heading);
-        label(GuideEntry + i * 2 + 1, Guide, guide[i].text, Face::Body, Tone::Secondary);
+        label(GuideEntry + i * 2, Guide, guide[i].title.get(), Face::Heading);
+        label(GuideEntry + i * 2 + 1, Guide, guide[i].text.get(), Face::Body, Tone::Secondary);
     }
+}
+
+void Window::buildLanguageMenu() {
+    const auto bar = CreateMenu();
+    const auto menu = CreatePopupMenu();
+    if (!bar || !menu) {
+        if (bar) DestroyMenu(bar);
+        if (menu) DestroyMenu(menu);
+        throw Error{tr(L"Could not create the language menu.", L"无法创建语言菜单。")};
+    }
+    AppendMenuW(menu, MF_STRING, LanguageSystem, L"System default / 跟随系统");
+    AppendMenuW(menu, MF_STRING, LanguageEnglish, L"English");
+    AppendMenuW(menu, MF_STRING, LanguageChinese, L"简体中文");
+    CheckMenuRadioItem(menu, LanguageSystem, LanguageChinese, LanguageSystem + static_cast<int>(language_), MF_BYCOMMAND);
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(menu), L"Language / 语言");
+    SetMenu(hwnd_, bar);
+}
+
+void Window::changeLanguage(Language language) {
+    if (language_ == language) return;
+    store_.saveLanguage(languageCode(language));
+    language_ = language;
+    useLanguage(language);
+    updating_ = true;
+    const std::pair<int, int> selections[] = {
+        {Position, selection(Position)}, {Rotation, selection(Rotation)},
+        {WindowSize, selection(WindowSize)}, {Temporal, selection(Temporal)},
+    };
+    buildControls();
+    for (const auto& [id, index] : selections) selected(id, index);
+    describeFilters();
+    updating_ = false;
+    CheckMenuRadioItem(GetSubMenu(GetMenu(hwnd_), 0), LanguageSystem, LanguageChinese,
+        LanguageSystem + static_cast<int>(language_), MF_BYCOMMAND);
+    setText(Notice, L"");
+    updateStatus();
+    layout();
 }
 
 void Window::setFonts() {
@@ -471,17 +522,24 @@ int Window::field(int labelId, int input, int x, int y, int width) {
     const int line = lineHeight(Face::Body);
     const int labelWidth = std::min(px(115), width / 3);
     const int height = std::max(px(32), line + px(12));
-    const int descriptionHeight = labelHeight(labelId, labelWidth - px(8));
-    y += px(3);
-    place(labelId, x, y + std::max(0, (height - descriptionHeight) / 2), labelWidth - px(8), descriptionHeight);
-    place(input, x + labelWidth, y, width - labelWidth, height);
+    const auto control = item(input);
+    int natural = 0;
     if (isCombo(input)) {
-        auto control = item(input);
-        int natural = 0;
         const auto count = SendMessageW(control, CB_GETCOUNT, 0, 0);
         for (int i = 0; i < count; ++i) natural = std::max(natural, textWidth(input, choiceText(control, i)));
-        SendMessageW(control, CB_SETDROPPEDWIDTH, std::max(width - labelWidth, natural + px(34)), 0);
     }
+    y += px(3);
+    const bool stacked = width - labelWidth < natural + px(33);
+    const int inputWidth = stacked ? width : width - labelWidth;
+    if (isCombo(input)) SendMessageW(control, CB_SETDROPPEDWIDTH, std::max(inputWidth, natural + px(34)), 0);
+    if (stacked) {
+        y = placeLabel(labelId, x, y, width) + px(3);
+        place(input, x, y, inputWidth, height);
+        return y + height + px(8);
+    }
+    const int descriptionHeight = labelHeight(labelId, labelWidth - px(8));
+    place(labelId, x, y + std::max(0, (height - descriptionHeight) / 2), labelWidth - px(8), descriptionHeight);
+    place(input, x + labelWidth, y, inputWidth, height);
     return y + std::max(height, descriptionHeight) + px(8);
 }
 
@@ -540,7 +598,10 @@ int Window::tracking(int x, int y, int width, bool wide) {
         t = placeLabel(RoleDetail, l, t, w) + px(10);
         t = flow({RolePresetBase, RolePresetBase + 1, RolePresetBase + 2, RolePresetBase + 3,
                   RolePresetBase + 4, RolePresetBase + 5}, l, t, w) + px(10);
-        const int cols = w >= px(270) ? 3 : 2;
+        int roleWidth = 0;
+        for (size_t i = 0; i < roleNames.size(); ++i)
+            roleWidth = std::max(roleWidth, textWidth(RoleBase + static_cast<int>(i), roleNames[i].get()) + px(26));
+        const int cols = std::clamp(w / std::max(1, roleWidth), 1, 3);
         const int columnWidth = w / cols, height = std::max(px(29), lineHeight(Face::Body) + px(7));
         for (int i = 0; i < static_cast<int>(roleNames.size()); ++i)
             place(RoleBase + i, l + (i % cols) * columnWidth, t + (i / cols) * height, columnWidth, height);
@@ -767,7 +828,7 @@ void Window::applyRoles(unsigned mask, bool save) {
         store_.saveConnection(config);
     }
     for (int i = 0; i < static_cast<int>(roleNames.size()); ++i) checked(RoleBase + i, (mask & (1u << i)) != 0);
-    if (save) tell(L"已启用 " + std::to_wstring(std::popcount(mask)) + L" 个身体追踪点。");
+    if (save) tell(tr(L"Enabled ", L"已启用 ") + std::to_wstring(std::popcount(mask)) + tr(L" body tracking points.", L" 个身体追踪点。"));
 }
 
 void Window::loadFilters(const FilterSettings& value) {
@@ -806,15 +867,15 @@ void Window::describeFilters() {
     }
     const auto describe = [](FilterKind method) {
         const auto& text = methods[static_cast<int>(method)];
-        return std::wstring(text.title) + L"\n" + text.detail;
+        return std::wstring(text.title.get()) + L"\n" + text.detail.get();
     };
-    setText(FilterDetail, p == r ? describe(p) : L"位置 · " + describe(p) + L"\n\n旋转 · " + describe(r));
+    setText(FilterDetail, p == r ? describe(p) : tr(L"Position · ", L"位置 · ") + describe(p) + tr(L"\n\nRotation · ", L"\n\n旋转 · ") + describe(r));
     const auto& timing = temporalChoices[static_cast<int>(filters_.resample)];
-    std::wstring detail = timing.detail;
+    std::wstring detail = timing.detail.get();
     if (filters_.resample == Resample::Interpolate)
-        detail = L"缓冲 " + std::to_wstring(filters_.bufferMs) + L" ms。 " + detail;
+        detail = tr(L"Buffer: ", L"缓冲 ") + std::to_wstring(filters_.bufferMs) + tr(L" ms. ", L" ms。 ") + detail;
     if (filters_.resample == Resample::Predict)
-        detail = L"预测上限 " + std::to_wstring(filters_.predictionMs) + L" ms。 " + detail;
+        detail = tr(L"Prediction limit: ", L"预测上限 ") + std::to_wstring(filters_.predictionMs) + tr(L" ms. ", L" ms。 ") + detail;
     setText(TemporalDetail, detail);
 }
 
@@ -829,7 +890,7 @@ void Window::saveFilters() {
     }
     savedFilters_ = filters_;
     describeFilters();
-    tell(L"滤波设置已保存。新版驱动会自动应用。");
+    tell(tr(L"Filter settings saved. The driver applies them automatically.", L"滤波设置已保存。新版驱动会自动应用。"));
 }
 
 float Window::numericValue(const Numeric& field) const {
@@ -846,8 +907,8 @@ bool Window::commitNumber(int id) {
     const auto canonical = [&](float v) { return field.real ? widen(decimal(v)) : std::to_wstring(static_cast<unsigned>(v)); };
     if (!value || *value < field.minimum || *value > field.maximum || (field.whole && std::trunc(*value) != *value)) {
         setText(id, canonical(original));
-        tell(L"请输入 " + canonical(field.minimum) + L" 到 " + canonical(field.maximum) +
-             (field.whole ? L" 之间的整数。" : L" 之间的数值。"));
+        tell(tr(L"Enter a value from ", L"请输入 ") + canonical(field.minimum) + tr(L" to ", L" 到 ") + canonical(field.maximum) +
+             (field.whole ? tr(L" (whole numbers only).", L" 之间的整数。") : tr(L".", L" 之间的数值。")));
         return true;
     }
     setText(id, canonical(*value));
@@ -920,8 +981,8 @@ void Window::showStatus(const Status& status) {
     }
     changed |= setText(TrackingDetail, trackingSummary(status)) && page_ == Tracking;
     changed |= setText(DriverDetail, status.state != "offline" && !status.lanDriver ?
-        L"SteamVR 正在使用旧版驱动。请注册新版驱动并重启 SteamVR，以使用 IP 和端口连接。" :
-        L"安装或切换驱动后重启 SteamVR。日常串流可关闭本控制台。") && page_ == Connection;
+        tr(L"SteamVR is using an older driver. Register this driver and restart SteamVR to connect by IP and port.", L"SteamVR 正在使用旧版驱动。请注册新版驱动并重启 SteamVR，以使用 IP 和端口连接。") :
+        tr(L"Restart SteamVR after installing or switching drivers. You can close this console while streaming.", L"安装或切换驱动后重启 SteamVR。日常串流可关闭本控制台。")) && page_ == Connection;
     if (changed) layout();
     if (previousAccent != activeTracking_) InvalidateRect(item(SummaryValue), nullptr, TRUE);
     const POINT sample{std::max(0, status.input), std::max(0, status.output)};
@@ -942,16 +1003,16 @@ void Window::startRegistration(bool remove) {
     registration_ = std::async(std::launch::async, [store = store_, remove]() -> std::wstring {
         try {
             store.registerDriver(remove);
-            return remove ? L"驱动已移除。请重启 SteamVR。" : L"驱动已注册。请重启 SteamVR。";
+            return remove ? tr(L"Driver removed. Restart SteamVR.", L"驱动已移除。请重启 SteamVR。") : tr(L"Driver registered. Restart SteamVR.", L"驱动已注册。请重启 SteamVR。");
         } catch (const Error& error) {
             return error.message;
         } catch (...) {
-            return L"无法更新 SteamVR 驱动注册，请重试。";
+            return tr(L"Could not update the SteamVR driver registration. Try again.", L"无法更新 SteamVR 驱动注册，请重试。");
         }
     });
     enabled(Register, false);
     enabled(Remove, false);
-    tell(remove ? L"正在移除驱动…" : L"正在注册驱动…");
+    tell(remove ? tr(L"Removing driver…", L"正在移除驱动…") : tr(L"Registering driver…", L"正在注册驱动…"));
 }
 
 void Window::checkRegistration() {
@@ -970,7 +1031,7 @@ void Window::checkRegistration() {
 void Window::runAction(const std::function<void()>& command) {
     try { command(); }
     catch (const Error& error) { tell(error.message); }
-    catch (const std::exception&) { tell(L"操作失败。请确认控制台可以读取和写入本地设置。"); }
+    catch (const std::exception&) { tell(tr(L"The operation failed. Check that the console can read and write local settings.", L"操作失败。请确认控制台可以读取和写入本地设置。")); }
 }
 
 void Window::dispatch(int id, int event) {
@@ -1003,21 +1064,21 @@ void Window::dispatch(int id, int event) {
             auto config = store_.connection();
             ++config.revision;
             store_.saveConnection(config);
-            tell(L"已请求重新对齐。戴好头显，面朝前静止约两秒。");
+            tell(tr(L"Realignment requested. Wear the headset, face forward, and stay still for about two seconds.", L"已请求重新对齐。戴好头显，面朝前静止约两秒。"));
             break;
         }
         case SaveConnection: {
             const auto address = trimmed(text(item(Address)));
             const auto port = parseNumber<unsigned>(text(item(Port)));
-            if (!validAddress(address)) throw Error{L"请输入有效的局域网 IPv4 地址。"};
-            if (!port || *port < 1 || *port > 65535) throw Error{L"UDP 端口必须是 1 到 65535 之间的整数。"};
+            if (!validAddress(address)) throw Error{tr(L"Enter a valid LAN IPv4 address.", L"请输入有效的局域网 IPv4 地址。")};
+            if (!port || *port < 1 || *port > 65535) throw Error{tr(L"The UDP port must be a whole number from 1 to 65535.", L"UDP 端口必须是 1 到 65535 之间的整数。")};
             auto config = store_.connection();
             store_.saveAddress(address);
             config.port = *port;
             store_.saveConnection(config);
             setText(Address, address);
             setText(Port, std::to_wstring(*port));
-            tell(L"已保存。请在头显填写同样的 IP 和端口。");
+            tell(tr(L"Saved. Enter the same IP address and port on the headset.", L"已保存。请在头显填写同样的 IP 和端口。"));
             break;
         }
         case Register: startRegistration(false); break;
@@ -1078,7 +1139,7 @@ LRESULT Window::handle(HWND window, UINT msg, WPARAM wparam, LPARAM lparam) {
         const auto info = reinterpret_cast<MINMAXINFO*>(lparam);
         const UINT dpi = GetDpiForWindow(window);
         RECT minimum{0, 0, MulDiv(500, dpi ? dpi : 96, 96), MulDiv(375, dpi ? dpi : 96, 96)};
-        AdjustWindowRectExForDpi(&minimum, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, FALSE,
+        AdjustWindowRectExForDpi(&minimum, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, GetMenu(window) != nullptr,
             WS_EX_CONTROLPARENT, dpi ? dpi : 96);
         MONITORINFO monitor{sizeof(MONITORINFO)};
         if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) {
@@ -1106,6 +1167,8 @@ LRESULT Window::handle(HWND window, UINT msg, WPARAM wparam, LPARAM lparam) {
         return reinterpret_cast<LRESULT>(paperBrush_);
     case WM_COMMAND:
         if (lparam) dispatch(LOWORD(wparam), HIWORD(wparam));
+        else if (const auto id = LOWORD(wparam); id >= LanguageSystem && id <= LanguageChinese)
+            runAction([&] { changeLanguage(static_cast<Language>(id - LanguageSystem)); });
         return 0;
     case WM_MOUSEWHEEL:
         if (view_) return SendMessageW(view_, msg, wparam, lparam);
@@ -1117,7 +1180,7 @@ LRESULT Window::handle(HWND window, UINT msg, WPARAM wparam, LPARAM lparam) {
     case WM_CLOSE:
         if (registration_.valid()) {
             closeAfterRegistration_ = true;
-            tell(L"SteamVR 驱动操作完成后将关闭窗口。");
+            tell(tr(L"This window will close when the SteamVR driver operation finishes.", L"SteamVR 驱动操作完成后将关闭窗口。"));
             return 0;
         }
         if (const auto focus = GetFocus(); focus && IsChild(hwnd_, focus))
@@ -1216,7 +1279,7 @@ void Window::capture(const fs::path& file) {
     void* pixels = nullptr;
     const auto dc = CreateCompatibleDC(nullptr);
     const auto bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
-    if (!bitmap) { DeleteDC(dc); throw Error{L"无法创建布局验证截图。"}; }
+    if (!bitmap) { DeleteDC(dc); throw Error{tr(L"Could not create the layout test screenshot.", L"无法创建布局验证截图。")}; }
     const auto old = SelectObject(dc, bitmap);
     const auto success = PrintWindow(hwnd_, dc, 0);
     std::ofstream output(file, std::ios::binary);
@@ -1230,7 +1293,7 @@ void Window::capture(const fs::path& file) {
     SelectObject(dc, old);
     DeleteObject(bitmap);
     DeleteDC(dc);
-    if (!success || !output) throw Error{L"无法保存布局验证截图。"};
+    if (!success || !output) throw Error{tr(L"Could not save the layout test screenshot.", L"无法保存布局验证截图。")};
 }
 
 void Window::verify(const fs::path& output) {
@@ -1254,13 +1317,13 @@ void Window::verify(const fs::path& output) {
         selected(Profile, i);
         dispatch(Profile, CBN_SELCHANGE);
         const auto persisted = store_.filters();
-        require(persisted == profiles[i].settings, L"Preset did not save: " + std::wstring(profiles[i].name));
+        require(persisted == profiles[i].settings, L"Preset did not save: " + std::wstring(profiles[i].name.get()));
         loadFilters(persisted);
-        require(selection(Profile) == i && choiceText(item(Profile), i) == profiles[i].name,
+        require(selection(Profile) == i && choiceText(item(Profile), i) == profiles[i].name.get(),
                 L"Preset did not reload into the menu.");
     }
     const auto off = store_.filters();
-    require(choiceText(item(Profile), selection(Profile)) == L"关闭" &&
+    require(choiceText(item(Profile), selection(Profile)) == tr(L"Off", L"关闭") &&
             off.position == FilterKind::Raw && off.rotation == FilterKind::Raw &&
             off.resample == Resample::Direct && !off.rejectSpikes &&
             !IsWindowEnabled(item(Buffer)) && !IsWindowEnabled(item(Prediction)),
@@ -1296,16 +1359,13 @@ void Window::verify(const fs::path& output) {
     require(pico::readConnectionSettings(store_.root / pico::legacySettingsFile, legacy, &legacyKey) &&
             legacy.port == initial.port && legacy.roles == initial.roles && legacy.revision == initial.revision,
             L"Legacy recovery settings changed.");
-    auto status = Status{"xr_error", pico::roleMask, -123456, -1, 4, 240, 120, false};
-    showStatus(status);
-    tell(L"更换地址、端口或电脑时，在头显 Bridge 的「修改电脑连接」中填写新的 IP 和端口。"
-         L"在 SteamVR 的「管理追踪器」里分配游戏角色。");
+    const auto status = Status{"xr_error", pico::roleMask, -123456, -1, 4, 240, 120, false};
     const auto checkLayout = [&](UINT dpi, int wide, int tall) {
         scroll_ = 0;
         dpi_ = dpi;
         setFonts();
         RECT frame{0, 0, px(wide), px(tall)};
-        AdjustWindowRectExForDpi(&frame, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, FALSE,
+        AdjustWindowRectExForDpi(&frame, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, TRUE,
                                  WS_EX_CONTROLPARENT, GetDpiForWindow(hwnd_));
         SetWindowPos(hwnd_, nullptr, 0, 0, frame.right - frame.left, frame.bottom - frame.top,
                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1367,26 +1427,48 @@ void Window::verify(const fs::path& output) {
         }
     };
     const auto nativeDpi = dpi_;
-    checkLayout(nativeDpi, 1032, 735);
-    checkLayout(nativeDpi, 520, 400);
-    for (const auto dpi : {96u, 120u, 144u, 168u, 192u, 240u}) {
-        for (const auto& [width, height] : {std::pair{1032, 735}, std::pair{620, 470}, std::pair{520, 400}}) {
-            checkLayout(dpi, width, height);
-            if (dpi == 96 && width == 1032) {
-                switchPage(Filtering);
-                capture(output / L"filter-wide.bmp");
-            }
-            if (dpi == 192 && width == 520) {
-                switchPage(Filtering);
-                scrollTo(controls_.at(FilterTitle).rect.top - px(12));
-                capture(output / L"filter-compact-200.bmp");
+    const auto currentFilters = filters_;
+    for (const auto language : {Language::English, Language::Chinese}) {
+        SendMessageW(hwnd_, WM_COMMAND, LanguageSystem + static_cast<int>(language), 0);
+        const bool chinese = language == Language::Chinese;
+        require(parseLanguage(store_.language()) == language &&
+                text(item(NavFilter)) == (chinese ? L"滤波与插帧" : L"Filters") &&
+                choiceText(item(Profile), 4) == (chinese ? L"顺滑动作" : L"Smooth motion"),
+                L"Language choice did not update the menu and controls.");
+        require(text(item(Port)) == L"65535" && filters_ == currentFilters && selection(Position) == 7,
+                L"Changing language modified the user's controls or filters.");
+        showStatus(status);
+        require(text(item(SummaryValue)) == (chinese ? L"OpenXR 错误" : L"OpenXR error"),
+                L"Driver status was not localized.");
+        tell(tr(L"If you change PC or port, enter the new IP and port in Edit PC connection on the headset. "
+                L"Assign game roles in SteamVR's Manage Trackers settings.",
+                L"更换地址、端口或电脑时，在头显 Bridge 的「修改电脑连接」中填写新的 IP 和端口。"
+                L"在 SteamVR 的「管理追踪器」里分配游戏角色。"));
+        checkLayout(nativeDpi, 1032, 735);
+        checkLayout(nativeDpi, 520, 400);
+        const auto name = widen(languageCode(language));
+        for (const auto dpi : {96u, 120u, 144u, 168u, 192u, 240u}) {
+            for (const auto& [width, height] : {std::pair{1032, 735}, std::pair{620, 470}, std::pair{520, 400}}) {
+                checkLayout(dpi, width, height);
+                if (dpi == 96 && width == 1032) {
+                    switchPage(Filtering);
+                    capture(output / (L"filter-wide-" + name + L".bmp"));
+                }
+                if (dpi == 192 && width == 520) {
+                    switchPage(Filtering);
+                    scrollTo(controls_.at(FilterTitle).rect.top - px(12));
+                    capture(output / (L"filter-compact-200-" + name + L".bmp"));
+                }
             }
         }
     }
-    std::ofstream(output / L"verified.txt") << "OK. Native DPI " << nativeDpi << ", 80 page layouts.\n";
+    SendMessageW(hwnd_, WM_COMMAND, LanguageSystem, 0);
+    require(store_.language() == "system", L"System language choice was not saved.");
+    std::ofstream(output / L"verified.txt") << "OK. Native DPI " << nativeDpi << ", 160 bilingual page layouts.\n";
 }
 
 int run(HINSTANCE module, int show) {
+    useLanguage(Language::System);
     int count = 0;
     auto** argv = CommandLineToArgvW(GetCommandLineW(), &count);
     fs::path verification;
@@ -1394,7 +1476,7 @@ int run(HINSTANCE module, int show) {
     LocalFree(argv);
     try {
         INITCOMMONCONTROLSEX common{sizeof(common), ICC_STANDARD_CLASSES | ICC_UPDOWN_CLASS};
-        if (!InitCommonControlsEx(&common)) throw Error{L"无法加载 Windows 通用控件。"};
+        if (!InitCommonControlsEx(&common)) throw Error{tr(L"Could not load Windows common controls.", L"无法加载 Windows 通用控件。")};
         if (!verification.empty()) {
             const auto state = verification / L"state";
             fs::create_directories(state);
@@ -1405,7 +1487,7 @@ int run(HINSTANCE module, int show) {
             return 0;
         }
         const auto mutex = CreateMutexW(nullptr, FALSE, L"Local\\PicoMotionBridgeGui");
-        if (!mutex) throw Error{L"无法启动 PICO Motion Bridge。"};
+        if (!mutex) throw Error{tr(L"Could not start PICO Motion Bridge.", L"无法启动 PICO Motion Bridge。")};
         const bool duplicate = GetLastError() == ERROR_ALREADY_EXISTS;
         const std::unique_ptr<void, decltype(&CloseHandle)> lock(mutex, CloseHandle);
         if (duplicate) {
@@ -1413,7 +1495,7 @@ int run(HINSTANCE module, int show) {
                 ShowWindow(existing, SW_RESTORE);
                 SetForegroundWindow(existing);
             } else {
-                MessageBoxW(nullptr, L"控制台已在运行。", L"PICO Motion Bridge", MB_OK | MB_ICONINFORMATION);
+                MessageBoxW(nullptr, tr(L"The console is already running.", L"控制台已在运行。"), L"PICO Motion Bridge", MB_OK | MB_ICONINFORMATION);
             }
             return 0;
         }
@@ -1427,7 +1509,7 @@ int run(HINSTANCE module, int show) {
         }
         return static_cast<int>(message.wParam);
     } catch (...) {
-        std::wstring message = L"无法启动 PICO Motion Bridge。";
+        std::wstring message = tr(L"Could not start PICO Motion Bridge.", L"无法启动 PICO Motion Bridge。");
         try { throw; }
         catch (const Error& error) { message = error.message; }
         catch (const std::exception& error) { message += L"\n" + widen(error.what()); }

@@ -39,6 +39,8 @@ struct Store {
     Status status() const;
     std::wstring address() const;
     void saveAddress(const std::wstring& address) const;
+    std::string language() const;
+    void saveLanguage(std::string_view language) const;
     void registerDriver(bool remove) const;
 };
 

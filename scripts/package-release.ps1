@@ -11,8 +11,8 @@ if ([IO.Path]::GetRelativePath($root, $archive) -notmatch '^\.\.(?:[/\\]|$)' -or
 }
 
 $expected = @(
-    'LICENSE', 'LICENSE-OpenXR.txt', 'THIRD_PARTY_NOTICES.md', '使用说明.md', 'PICO-Motion-Bridge.apk',
-    'Windows/MotionBridge.exe', 'Windows/使用说明.md', 'Windows/driver/LICENSE-OpenVR.txt',
+    'LICENSE', 'LICENSE-OpenXR.txt', 'THIRD_PARTY_NOTICES.md', '使用说明.md', 'USER_GUIDE.en.md', 'PICO-Motion-Bridge.apk',
+    'Windows/MotionBridge.exe', 'Windows/使用说明.md', 'Windows/USER_GUIDE.en.md', 'Windows/driver/LICENSE-OpenVR.txt',
     'Windows/driver/driver.vrdrivermanifest', 'Windows/driver/bin/win64/driver_pico_steamlink.dll',
     'Windows/driver/resources/settings/default.vrsettings'
 )
