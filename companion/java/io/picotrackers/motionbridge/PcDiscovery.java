@@ -37,22 +37,19 @@ final class PcDiscovery {
 
     static List<Computer> find(Context context) throws IOException {
         ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
-        Network network = null;
         List<LinkAddress> addresses = new ArrayList<>();
         for (Network candidate : manager.getAllNetworks()) {
             NetworkCapabilities caps = manager.getNetworkCapabilities(candidate);
             LinkProperties links = manager.getLinkProperties(candidate);
-            if (caps == null || links == null || (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+            if (caps == null || links == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
+                    (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
                     !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) continue;
             for (LinkAddress address : links.getLinkAddresses()) {
                 if (address.getAddress() instanceof Inet4Address) addresses.add(address);
             }
-            if (!addresses.isEmpty()) {
-                network = candidate;
-                break;
-            }
+            if (!addresses.isEmpty()) break;
         }
-        if (network == null) return new ArrayList<>();
+        if (addresses.isEmpty()) return new ArrayList<>();
 
         Set<InetAddress> destinations = new LinkedHashSet<>();
         destinations.add(InetAddress.getByAddress(new byte[]{-1, -1, -1, -1}));
@@ -71,7 +68,8 @@ final class PcDiscovery {
         DatagramPacket incoming = new DatagramPacket(buffer, buffer.length);
         Map<String, Computer> computers = new LinkedHashMap<>();
         try (DatagramSocket socket = new DatagramSocket()) {
-            network.bindSocket(socket);
+            // Route probes normally, just like the pose socket. The active VPN or
+            // headset policy may forbid explicitly binding to a physical network.
             socket.setBroadcast(true);
             socket.setSoTimeout(130);
             long end = SystemClock.elapsedRealtime() + 2100;
