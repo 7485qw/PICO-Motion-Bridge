@@ -1,6 +1,4 @@
 param(
-    [string]$Address,
-    [uint16]$Port,
     [string]$Ndk = '.tools/android-ndk-r28c',
     [string]$BuildTools = '.tools/android-15',
     [string]$AndroidJar = '.tools/sdk/android-35/android.jar',
@@ -14,20 +12,11 @@ $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path -Parent $PSScriptRoot)
 $dist = $Destination
 $work = 'build/companion-lan-' + [Guid]::NewGuid().ToString('N').Substring(0,8)
-$null = New-Item -ItemType Directory -Force "$work/lib", "$work/classes", "$work/generated", "$work/dex", "$work/assets", $dist
+$null = New-Item -ItemType Directory -Force "$work/lib", "$work/classes", "$work/generated", "$work/dex", $dist
 
 function Run([string]$Program, [string[]]$Arguments) {
     & $Program @Arguments
     if ($LASTEXITCODE) { throw "$Program failed with exit code $LASTEXITCODE" }
-}
-
-$preset = "$work/assets/bridge-default.txt"
-if ($Address) {
-    $ip = [Net.IPAddress]::Parse($Address)
-    if ($ip.AddressFamily -ne 'InterNetwork' -or $ip.ToString() -ne $Address -or $ip.GetAddressBytes()[0] -in 0,127 -or
-        $ip.GetAddressBytes()[0] -ge 224) { throw 'Enter a LAN IPv4 address.' }
-    $endpoint = '{0}:{1}' -f $Address, $(if ($Port) { $Port } else { 47982 })
-    [IO.File]::WriteAllText((Join-Path $PWD $preset), $endpoint, [Text.Encoding]::ASCII)
 }
 
 Run python @('-c', 'import pathlib,sys,zipfile; pathlib.Path(sys.argv[2]).write_bytes(zipfile.ZipFile(sys.argv[1]).read("jni/arm64-v8a/libopenxr_loader.so"))',
@@ -47,7 +36,7 @@ Run $cc @('-std=c++17','-O2','-Wall','-Wextra','-Werror','-fPIC','-static-libstd
 $aapt = Join-Path $BuildTools 'aapt2.exe'
 Run $aapt @('compile','--dir','companion/res','-o',"$work/res.zip")
 Run $aapt @('link','-I',$AndroidJar,'--manifest','companion/AndroidManifest.xml',
-    '--java',"$work/generated",'-A',"$work/assets",'-o',"$work/resources.apk","$work/res.zip")
+    '--java',"$work/generated",'-o',"$work/resources.apk","$work/res.zip")
 $sources = @(Get-ChildItem companion/java, "$work/generated" -Recurse -Filter '*.java' | ForEach-Object FullName)
 Run javac (@('-encoding','UTF-8','--release','8','-Xlint:-options','-classpath',
     $AndroidJar,'-d',"$work/classes") + $sources)

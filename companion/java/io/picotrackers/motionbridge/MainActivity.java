@@ -15,14 +15,18 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.text.InputType;
 import android.view.View;
 import android.widget.Button;
-import android.widget.EditText;
+import android.widget.ArrayAdapter;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import java.io.IOException;
+import java.util.Collections;
+import java.util.List;
 
 public final class MainActivity extends Activity {
     private static final int PAPER = Color.rgb(241, 247, 245);
@@ -33,7 +37,9 @@ public final class MainActivity extends Activity {
     private static final int SPATIAL_REQUEST = 49;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private TextView headline, endpoint, metrics, codes;
-    private Button start, stop, edit;
+    private Button start, stop;
+    private AlertDialog discoveryDialog;
+    private Thread discoveryThread;
     private final Runnable update = new Runnable() {
         @Override public void run() {
             refresh();
@@ -86,8 +92,8 @@ public final class MainActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         add(layout, row, 12);
-        start = button(getString(R.string.start_forwarding), true);
-        start.setOnClickListener(v -> requestStart());
+        start = button(getString(R.string.find_pc), true);
+        start.setOnClickListener(v -> findComputer());
         addButton(row, start, 0);
         stop = button(getString(R.string.stop_forwarding), false);
         stop.setOnClickListener(v -> {
@@ -98,9 +104,6 @@ public final class MainActivity extends Activity {
         LinearLayout options = new LinearLayout(this);
         options.setOrientation(LinearLayout.HORIZONTAL);
         add(layout, options, 6);
-        edit = button(getString(R.string.edit_connection), false);
-        edit.setOnClickListener(v -> editConnection());
-        addButton(options, edit, 0);
         Button copy = button(getString(R.string.copy_diagnostics), false);
         copy.setOnClickListener(v -> {
             String report = headline.getText() + "\n" + endpoint.getText() + "\n" +
@@ -108,10 +111,10 @@ public final class MainActivity extends Activity {
             getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("Motion Bridge", report));
             Toast.makeText(this, R.string.diagnostics_copied, Toast.LENGTH_SHORT).show();
         });
-        addButton(options, copy, 8);
+        addButton(options, copy, 0);
         Button language = button("Language / 语言", false);
         language.setOnClickListener(v -> selectLanguage());
-        add(layout, language, 6);
+        addButton(options, language, 8);
         add(layout, label(getString(R.string.calibration_hint), 13, SECONDARY), 12);
     }
 
@@ -123,6 +126,11 @@ public final class MainActivity extends Activity {
     @Override protected void onPause() {
         handler.removeCallbacks(update);
         super.onPause();
+    }
+
+    @Override protected void onDestroy() {
+        if (discoveryDialog != null) discoveryDialog.dismiss();
+        super.onDestroy();
     }
 
     private void refresh() {
@@ -139,12 +147,11 @@ public final class MainActivity extends Activity {
         codes.setText(state.stage < 0 ? "" : getString(R.string.diagnostic_codes, state.state, state.result, state.message));
         start.setEnabled(!active);
         stop.setEnabled(active);
-        edit.setEnabled(!active);
     }
 
     private void requestStart() {
         if (ComputerConnection.load(this) == null) {
-            editConnection();
+            findComputer();
             return;
         }
         try {
@@ -185,53 +192,71 @@ public final class MainActivity extends Activity {
                 .setNegativeButton(R.string.cancel, null).show();
     }
 
-    private void editConnection() {
-        ComputerConnection current = ComputerConnection.load(this);
-        EditText address = new EditText(this);
-        address.setId(View.generateViewId());
-        address.setSingleLine(true);
-        address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        address.setHint("192.168.1.100");
-        if (current != null) address.setText(current.address);
-        EditText port = new EditText(this);
-        port.setId(View.generateViewId());
-        port.setSingleLine(true);
-        port.setInputType(InputType.TYPE_CLASS_NUMBER);
-        port.setText(Integer.toString(current == null ? ComputerConnection.DEFAULT_PORT : current.port));
-        TextView addressLabel = label(getString(R.string.pc_ipv4), 14, INK);
-        addressLabel.setLabelFor(address.getId());
-        TextView portLabel = label(getString(R.string.udp_port), 14, INK);
-        portLabel.setLabelFor(port.getId());
+    private void findComputer() {
+        if (discoveryDialog != null || BridgeService.active()) return;
         LinearLayout field = new LinearLayout(this);
         field.setOrientation(LinearLayout.VERTICAL);
-        field.setPadding(dp(22), dp(14), dp(22), dp(8));
-        add(field, label(getString(R.string.connection_instructions), 13, SECONDARY), 0);
-        add(field, addressLabel, 12);
-        add(field, address, 2);
-        add(field, portLabel, 10);
-        add(field, port, 2);
-        ScrollView scroller = new ScrollView(this);
-        scroller.addView(field);
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(R.string.edit_connection)
-                .setView(scroller).setNegativeButton(R.string.cancel, null).setPositiveButton(R.string.save, null).create();
-        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-            String ip = address.getText().toString();
-            if (!ComputerConnection.validAddress(ip)) {
-                address.setError(getString(R.string.invalid_ip));
-                address.requestFocus();
-                return;
-            }
-            ComputerConnection connection = ComputerConnection.parse(ip, port.getText().toString());
-            if (connection == null) {
-                port.setError(getString(R.string.invalid_port));
-                port.requestFocus();
-                return;
-            }
-            connection.save(this);
-            dialog.dismiss();
-            refresh();
-        }));
+        field.setPadding(dp(22), dp(12), dp(22), dp(8));
+        TextView status = label("", 15, SECONDARY);
+        add(field, status, 0);
+        ListView list = new ListView(this);
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1);
+        list.setAdapter(adapter);
+        list.setVisibility(View.GONE);
+        field.addView(list, new LinearLayout.LayoutParams(-1, dp(180)));
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(R.string.find_pc)
+                .setView(field).setNegativeButton(R.string.cancel, null)
+                .setNeutralButton(R.string.search_again, null).create();
+        discoveryDialog = dialog;
+        dialog.setOnDismissListener(ignored -> {
+            discoveryDialog = null;
+            if (discoveryThread != null) discoveryThread.interrupt();
+        });
+        dialog.setOnShowListener(ignored -> {
+            Button retry = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
+            retry.setOnClickListener(v -> scan(dialog, status, list, adapter, retry));
+            scan(dialog, status, list, adapter, retry);
+        });
         dialog.show();
+    }
+
+    private void scan(AlertDialog dialog, TextView status, ListView list, ArrayAdapter<String> adapter, Button retry) {
+        retry.setEnabled(false);
+        list.setVisibility(View.GONE);
+        adapter.clear();
+        status.setText(R.string.searching_pc);
+        Context application = getApplicationContext();
+        discoveryThread = new Thread(() -> {
+            List<PcDiscovery.Computer> result;
+            int emptyMessage = R.string.no_pc;
+            try {
+                result = PcDiscovery.find(application);
+            } catch (IOException | SecurityException failure) {
+                result = Collections.emptyList();
+                emptyMessage = R.string.discovery_error;
+                android.util.Log.w("PicoMotionBridge", "LAN discovery failed", failure);
+            }
+            final List<PcDiscovery.Computer> computers = result;
+            final int hint = computers.isEmpty() ? emptyMessage : R.string.select_pc;
+            if (Thread.currentThread().isInterrupted()) return;
+            handler.post(() -> {
+                if (discoveryDialog != dialog) return;
+                retry.setEnabled(true);
+                status.setText(hint);
+                if (computers.isEmpty()) return;
+                for (PcDiscovery.Computer pc : computers) {
+                    String name = pc.name.isEmpty() ? getString(R.string.unnamed_pc) : pc.name;
+                    adapter.add(name + "  ·  " + pc.connection.address);
+                }
+                list.setVisibility(View.VISIBLE);
+                list.setOnItemClickListener((parent, row, index, id) -> {
+                    computers.get(index).connection.save(this);
+                    dialog.dismiss();
+                    requestStart();
+                });
+            });
+        }, "PicoLanDiscovery");
+        discoveryThread.start();
     }
 
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }

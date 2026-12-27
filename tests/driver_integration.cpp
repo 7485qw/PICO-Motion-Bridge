@@ -5,6 +5,7 @@
 
 #include "openvr_driver.h"
 #include "../src/connection_settings.hpp"
+#include "../src/discovery.hpp"
 #include "../src/protocol.hpp"
 
 #include <cassert>
@@ -85,7 +86,8 @@ int wmain(int argc, wchar_t** argv) {
     assert(argc >= 3 && argc <= 5);
     const std::wstring mode = argc > 3 ? argv[3] : L"";
     const bool live = mode == L"--headset";
-    const bool lan = live || mode == L"--lan";
+    const bool fallback = mode == L"--discovery-fallback";
+    const bool lan = live || mode == L"--lan" || fallback;
     assert(!live || argc == 5);
     assert(SetEnvironmentVariableW(L"LOCALAPPDATA", argv[2]));
     const auto settings = std::filesystem::path(argv[2]) / L"PicoSteamLink";
@@ -111,6 +113,7 @@ int wmain(int argc, wchar_t** argv) {
         assert(port && port <= 65535);
         endpoint.sin_port = htons(static_cast<uint16_t>(port));
     }
+    if (fallback) endpoint.sin_port = htons(pico::discovery::primaryPort);
     const pico::Key legacyKey{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
     std::ofstream(settings / L"settings.txt")
         << ntohs(endpoint.sin_port) << "\n0102030405060708090a0b0c0d0e0f10\n7\n0\n";
@@ -154,6 +157,36 @@ int wmain(int argc, wchar_t** argv) {
         closesocket(socketHandle);
         WSACleanup();
         return peakInput > 0 ? 0 : 1;
+    }
+
+    using namespace pico::discovery;
+    sockaddr_in discovery = endpoint;
+    discovery.sin_port = htons(fallback ? fallbackPort : primaryPort);
+    Query query{'P','M','B','F','i','n','d','1',0,1,2,3,4,5,6,7};
+    Reply reply{};
+    const auto search = [&] {
+        assert(sendto(socketHandle, query.data(), static_cast<int>(query.size()), 0,
+                      reinterpret_cast<const sockaddr*>(&discovery), sizeof(discovery)) == query.size());
+        Sleep(50);
+        driver->RunFrame();
+        return recv(socketHandle, reply.data(), static_cast<int>(reply.size()), 0);
+    };
+    const auto noDiscoveryReply = [](int count) {
+        const int error = WSAGetLastError();
+        return count == SOCKET_ERROR && (error == WSAEWOULDBLOCK || error == WSAECONNRESET);
+    };
+    query[0] = 'X';
+    assert(noDiscoveryReply(search()));
+    query[0] = 'P';
+    const int replyLength = search();
+    if (lan) {
+        assert(replyLength >= static_cast<int>(replyHeaderSize) && replyLength <= static_cast<int>(reply.size()));
+        assert(std::equal(replyMagic.begin(), replyMagic.end(), reply.begin()));
+        assert(std::equal(query.begin() + queryMagic.size(), query.end(), reply.begin() + replyMagic.size()));
+        const auto advertised = (static_cast<uint8_t>(reply[querySize]) << 8) | static_cast<uint8_t>(reply[querySize + 1]);
+        assert(advertised == ntohs(endpoint.sin_port));
+    } else {
+        assert(noDiscoveryReply(replyLength));
     }
 
     pico::Packet packet{};

@@ -1,4 +1,4 @@
-# PICO Motion Bridge · Windows 1.3.1
+# PICO Motion Bridge · Windows 1.4.0
 
 [简体中文使用说明](使用说明.md)
 
@@ -7,11 +7,11 @@ The Windows x64 bundle includes a native Win32 console and a SteamVR driver. Run
 ## Setup
 
 1. In the Windows console, open **Connection & driver**, then select **Register driver**. Start or restart SteamVR. Register again if you move the driver folder. To remove it, select **Remove driver** and restart SteamVR.
-2. Note the LAN IPv4 address and UDP port shown on the same page. Enter them under **Edit PC connection** on the headset.
-3. Select **Start forwarding** on the headset, open official Steam Link, and stream to the PC. Face forward and hold still for two seconds to align the tracking spaces.
+2. Check the PC name and discoverability under **LAN discovery**. On the headset, tap **Find a PC** and select that name. The driver advertises the pose endpoint automatically.
+3. Open official Steam Link and stream to the PC. Face forward and hold still for two seconds to align the tracking spaces.
 4. In **Trackers**, choose the SteamVR tracking points. The default is waist and both feet. Use SteamVR's **Manage Trackers** screen to assign game roles.
 
-The console can be closed during streaming. The driver reads saved settings from `%LOCALAPPDATA%/PicoSteamLink`. In a narrow window, settings stack vertically. Scroll or use Tab to reach lower controls. Numeric edits are saved when you press Enter or leave the field.
+The console can be closed during discovery or streaming while SteamVR is running. The driver reads saved settings from `%LOCALAPPDATA%/PicoSteamLink`. In a narrow window, settings stack vertically. Scroll or use Tab to reach lower controls. Numeric edits are saved when you press Enter or leave the field.
 
 ## Filters and output
 

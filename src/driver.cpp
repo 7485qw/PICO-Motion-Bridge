@@ -7,6 +7,7 @@
 #include "openvr_driver.h"
 #include "alignment.hpp"
 #include "connection_settings.hpp"
+#include "discovery.hpp"
 #include "pose_filter.hpp"
 
 #include <array>
@@ -33,6 +34,32 @@ bool onLink(const sockaddr_in& peer) {
     if (!first || first >= 224) return false;
     MIB_IPFORWARDROW route{};
     return GetBestRoute(peer.sin_addr.s_addr, 0, &route) == NO_ERROR && route.dwForwardType == MIB_IPROUTE_TYPE_DIRECT;
+}
+
+SOCKET listenUdp(uint16_t port) {
+    const auto handle = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (handle == INVALID_SOCKET) return handle;
+    u_long nonblocking = 1;
+    int exclusive = 1;
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_port = htons(port);
+    if (!setsockopt(handle, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                    reinterpret_cast<const char*>(&exclusive), sizeof(exclusive)) &&
+        !ioctlsocket(handle, FIONBIO, &nonblocking) &&
+        !bind(handle, reinterpret_cast<const sockaddr*>(&local), sizeof(local))) return handle;
+    closesocket(handle);
+    return INVALID_SOCKET;
+}
+
+std::string discoveryName() {
+    wchar_t name[MAX_COMPUTERNAME_LENGTH + 1]{};
+    DWORD length = static_cast<DWORD>(std::size(name));
+    if (!GetComputerNameW(name, &length)) return {};
+    char utf8[pico::discovery::maxNameSize]{};
+    const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, static_cast<int>(length),
+        utf8, static_cast<int>(std::size(utf8)), nullptr, nullptr);
+    return size > 0 ? std::string(utf8, size) : std::string{};
 }
 
 pico::Pose fromMatrix(const vr::HmdMatrix34_t& matrix) {
@@ -156,10 +183,12 @@ public:
             std::filesystem::create_directories(root_, error);
         }
         vr::VRDriverLog()->Log("PICO Steam Link tracking driver initialized");
+        discoveryName_ = discoveryName();
         return vr::VRInitError_None;
     }
     void Cleanup() override {
         closeReceiver();
+        closeDiscovery();
         for (auto& device : devices_) device.reset();
         for (auto& object : objects_) object = {};
         if (!root_.empty()) {
@@ -187,6 +216,10 @@ public:
             nextConfig_ = now + 250ms;
         }
         const auto received = receive(now);
+        if (discovery_ != INVALID_SOCKET && now >= nextDiscovery_) {
+            replyToDiscovery();
+            nextDiscovery_ = now + 40ms;
+        }
         const bool online = lastPacket_ != Clock::time_point{} && now - lastPacket_ <= 350ms;
         const bool objectMode = packet_.status == pico::Status::ObjectTracking ||
                                 packet_.status == pico::Status::ObjectWaiting ||
@@ -331,6 +364,7 @@ private:
                 value.lan = false;
         }
         if (value.port != settings_.port || value.lan != settings_.lan || value.key != settings_.key) {
+            closeDiscovery();
             closeReceiver();
             lastPacket_ = {};
             currentStream_ = 0;
@@ -345,23 +379,42 @@ private:
             resetFilters();
         }
         settings_ = value;
-        if (receiver_ != INVALID_SOCKET) return;
-        receiver_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        if (receiver_ == INVALID_SOCKET) return;
-        u_long nonblocking = 1;
-        int exclusive = 1;
-        sockaddr_in local{};
-        local.sin_family = AF_INET;
-        local.sin_port = htons(uint16_t(value.port));
-        if (setsockopt(receiver_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
-                       reinterpret_cast<const char*>(&exclusive), sizeof(exclusive)) ||
-            ioctlsocket(receiver_, FIONBIO, &nonblocking) ||
-            bind(receiver_, reinterpret_cast<const sockaddr*>(&local), sizeof(local))) closeReceiver();
+        if (receiver_ == INVALID_SOCKET) receiver_ = listenUdp(static_cast<uint16_t>(value.port));
+        if (settings_.lan && receiver_ != INVALID_SOCKET && discovery_ == INVALID_SOCKET) {
+            discovery_ = listenUdp(pico::discovery::primaryPort);
+            if (discovery_ == INVALID_SOCKET) discovery_ = listenUdp(pico::discovery::fallbackPort);
+        }
     }
 
     void closeReceiver() {
         if (receiver_ != INVALID_SOCKET) closesocket(receiver_);
         receiver_ = INVALID_SOCKET;
+    }
+
+    void closeDiscovery() {
+        if (discovery_ != INVALID_SOCKET) closesocket(discovery_);
+        discovery_ = INVALID_SOCKET;
+    }
+
+    void replyToDiscovery() {
+        using namespace pico::discovery;
+        for (int i = 0; i < 8; ++i) {
+            Query query{};
+            sockaddr_in peer{};
+            int peerSize = sizeof(peer);
+            const int count = recvfrom(discovery_, query.data(), static_cast<int>(query.size()), 0,
+                reinterpret_cast<sockaddr*>(&peer), &peerSize);
+            if (count == SOCKET_ERROR) {
+                if (WSAGetLastError() == WSAEMSGSIZE) continue;
+                break;
+            }
+            if (count != static_cast<int>(query.size())) continue;
+            Reply reply{};
+            const auto size = buildReply(reply, query, static_cast<uint16_t>(settings_.port), discoveryName_);
+            if (!size || !onLink(peer)) continue;
+            sendto(discovery_, reply.data(), static_cast<int>(size), 0,
+                   reinterpret_cast<const sockaddr*>(&peer), peerSize);
+        }
     }
 
     bool receive(Clock::time_point now) {
@@ -442,7 +495,8 @@ private:
         const int physical = online ? int(packet_.physicalCount) - 1 : -1;
         status << name << '\n' << tracked << '\n' << (online ? packet_.xrResult : 0) << '\n'
                << physical << '\n' << objects << '\n' << (online ? packet_.bodyMessage : -1) << '\n'
-               << inputHz << '\n' << outputHz << "\nfilter-v1\nlan-v1\n";
+               << inputHz << '\n' << outputHz << "\nfilter-v1\nlan-v1\n"
+               << (discovery_ == INVALID_SOCKET ? "discovery-unavailable\n" : "discovery-ready\n");
         status.close();
         if (status) MoveFileExW(pending.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING);
     }
@@ -451,7 +505,10 @@ private:
     Settings settings_{{0}};
     pico::FilterSettings filters_;
     SOCKET receiver_ = INVALID_SOCKET;
+    SOCKET discovery_ = INVALID_SOCKET;
+    std::string discoveryName_;
     Clock::time_point nextConfig_{}, nextStatus_{}, lastPacket_{}, nextAck_{};
+    Clock::time_point nextDiscovery_{};
     Clock::time_point lastStats_{};
     unsigned packets_ = 0, outputFrames_ = 0;
     bool wasAligned_ = false;

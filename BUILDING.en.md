@@ -33,9 +33,7 @@ $options = @{
     Verify = $true
 }
 ./scripts/build-companion.ps1 @options
-./scripts/package-release.ps1 -Source dist/MotionBridge-LAN -Output dist/PICO-Motion-Bridge-v1.3.1.zip
+./scripts/package-release.ps1 -Source dist/MotionBridge-LAN -Output dist/PICO-Motion-Bridge-v1.4.0.zip
 ```
 
-By default the script uses the APK signing files in `%LOCALAPPDATA%/PicoSteamLink`, generating a local key if necessary. Pass `-SigningDirectory` to keep a separate development key. Android only accepts an in-place upgrade signed with the same certificate, so retain the keystore and its password.
-
-The default build leaves the desktop endpoint blank. Use `-Address` and `-Port` only for a local build with a prefilled endpoint.
+By default the script uses the APK signing files in `%LOCALAPPDATA%/PicoSteamLink`, generating a local key if necessary. Pass `-SigningDirectory` to keep a separate development key. Android only accepts an in-place upgrade signed with the same certificate, so retain the keystore and its password.\

@@ -34,7 +34,7 @@ enum Id : int {
     WindowLabel, WindowSize, Spikes, FilterDetail, TimingTitle, TemporalLabel, Temporal, TemporalDetail,
     PosHzLabel = 200, PosHz, PosBetaLabel, PosBeta, RotHzLabel, RotHz, RotBetaLabel, RotBeta,
     BufferLabel, Buffer, PredictionLabel, Prediction,
-    NetworkTitle = 230, AddressLabel, Address, PortLabel, Port, SaveConnection, NetworkDetail,
+    NetworkTitle = 230, ComputerName, DiscoveryState, NetworkDetail,
     DriverTitle, Register, Remove, DriverDetail,
     SpinBase = 310, GuideTitle = 330, CloseGuide, GuideEntry = 340,
     LanguageSystem = 500, LanguageEnglish, LanguageChinese
@@ -262,8 +262,6 @@ void Window::create(int show) {
     setFonts();
     const auto connection = store_.connection();
     applyRoles(connection.roles, false);
-    setText(Address, store_.address());
-    setText(Port, std::to_wstring(connection.port));
     savedFilters_ = store_.filters();
     loadFilters(savedFilters_);
     built_ = true;
@@ -318,7 +316,7 @@ HWND Window::combo(int id, std::initializer_list<const wchar_t*> options) {
 
 void Window::edit(int id, Page page) {
     auto control = add(id, page, WC_EDITW, L"", WS_TABSTOP | ES_AUTOHSCROLL, Face::Body, Tone::Normal, WS_EX_CLIENTEDGE);
-    SendMessageW(control, EM_SETLIMITTEXT, id == Address ? 15 : id == Port ? 5 : 16, 0);
+    SendMessageW(control, EM_SETLIMITTEXT, 16, 0);
 }
 
 void Window::checkbox(int id, Page page, std::wstring_view value) {
@@ -327,7 +325,7 @@ void Window::checkbox(int id, Page page, std::wstring_view value) {
 
 void Window::buildControls() {
     label(Title, Root, L"PICO Motion Bridge", Face::Title);
-    label(Version, Root, L"Windows 1.3.1", Face::Small, Tone::Secondary);
+    label(Version, Root, L"Windows 1.4.0", Face::Small, Tone::Secondary);
     button(NavTracking, Root, tr(L"Trackers", L"追踪器"));
     button(NavFilter, Root, tr(L"Filters", L"滤波与插帧"));
     button(NavConnection, Root, tr(L"Connection && driver", L"连接与驱动"));
@@ -384,13 +382,14 @@ void Window::buildControls() {
     }
     label(TemporalDetail, Filtering, L"", Face::Body, Tone::Secondary);
 
-    label(NetworkTitle, Connection, tr(L"LAN connection", L"局域网连接"), Face::Heading);
-    label(AddressLabel, Connection, tr(L"PC IPv4 address", L"电脑 IPv4"));
-    edit(Address, Connection);
-    label(PortLabel, Connection, tr(L"UDP port", L"UDP 端口"));
-    edit(Port, Connection);
-    button(SaveConnection, Connection, tr(L"Save connection", L"保存连接设置"));
-    label(NetworkDetail, Connection, tr(L"Enter this PC's IPv4 address and UDP port in Edit PC connection on the headset.", L"在头显 Bridge 的「修改电脑连接」里填写上面的电脑 IPv4 和 UDP 端口。"),
+    label(NetworkTitle, Connection, tr(L"LAN discovery", L"局域网发现"), Face::Heading);
+    wchar_t host[MAX_COMPUTERNAME_LENGTH + 1]{};
+    DWORD hostLength = static_cast<DWORD>(std::size(host));
+    const auto name = GetComputerNameW(host, &hostLength) ? host : tr(L"Motion Bridge PC", L"Motion Bridge 电脑");
+    label(ComputerName, Connection, std::wstring(tr(L"PC name: ", L"电脑名称：")) + name);
+    label(DiscoveryState, Connection, L"");
+    label(NetworkDetail, Connection, tr(L"On the headset, open Find a PC and select this computer. Keep both devices on the same LAN.",
+          L"在头显上打开「发现电脑」并选择这台电脑。请让两台设备连接同一局域网。"),
           Face::Body, Tone::Secondary);
     label(DriverTitle, Connection, tr(L"SteamVR driver", L"SteamVR 驱动"), Face::Heading);
     button(Register, Connection, tr(L"Register driver", L"注册驱动"));
@@ -649,9 +648,8 @@ int Window::connection(int x, int y, int width, bool wide) {
     const int gutter = px(12), leftWidth = wide ? (width - gutter) / 2 : width;
     const int leftEnd = card(x, y, leftWidth, [&](int l, int t, int w) {
         t = placeLabel(NetworkTitle, l, t, w) + px(5);
-        t = field(AddressLabel, Address, l, t, w);
-        t = field(PortLabel, Port, l, t, w);
-        t = flow({SaveConnection}, l, t, w) + px(10);
+        t = placeLabel(ComputerName, l, t, w) + px(6);
+        t = placeLabel(DiscoveryState, l, t, w) + px(8);
         return placeLabel(NetworkDetail, l, t, w);
     });
     const int rightEnd = card(wide ? x + leftWidth + gutter : x, wide ? y : leftEnd + gutter,
@@ -980,9 +978,18 @@ void Window::showStatus(const Status& status) {
         }
     }
     changed |= setText(TrackingDetail, trackingSummary(status)) && page_ == Tracking;
-    changed |= setText(DriverDetail, status.state != "offline" && !status.lanDriver ?
-        tr(L"SteamVR is using an older driver. Register this driver and restart SteamVR to connect by IP and port.", L"SteamVR 正在使用旧版驱动。请注册新版驱动并重启 SteamVR，以使用 IP 和端口连接。") :
-        tr(L"Restart SteamVR after installing or switching drivers. You can close this console while streaming.", L"安装或切换驱动后重启 SteamVR。日常串流可关闭本控制台。")) && page_ == Connection;
+    const wchar_t* discoveryStatus;
+    if (status.discovery == Status::Discovery::Ready)
+        discoveryStatus = tr(L"Discoverable on the local network", L"局域网可发现");
+    else if (status.state == "offline")
+        discoveryStatus = tr(L"Start SteamVR to enable discovery.", L"启动 SteamVR 后即可发现。");
+    else if (status.discovery == Status::Discovery::Unknown)
+        discoveryStatus = tr(L"Update the SteamVR driver and restart SteamVR to enable discovery.",
+                             L"请更新 SteamVR 驱动并重启 SteamVR，以启用发现功能。");
+    else
+        discoveryStatus = tr(L"Discovery unavailable. Check the driver and restart SteamVR.",
+                             L"发现服务不可用。请检查驱动并重启 SteamVR。");
+    changed |= setText(DiscoveryState, discoveryStatus) && page_ == Connection;
     if (changed) layout();
     if (previousAccent != activeTracking_) InvalidateRect(item(SummaryValue), nullptr, TRUE);
     const POINT sample{std::max(0, status.input), std::max(0, status.output)};
@@ -1067,20 +1074,6 @@ void Window::dispatch(int id, int event) {
             tell(tr(L"Realignment requested. Wear the headset, face forward, and stay still for about two seconds.", L"已请求重新对齐。戴好头显，面朝前静止约两秒。"));
             break;
         }
-        case SaveConnection: {
-            const auto address = trimmed(text(item(Address)));
-            const auto port = parseNumber<unsigned>(text(item(Port)));
-            if (!validAddress(address)) throw Error{tr(L"Enter a valid LAN IPv4 address.", L"请输入有效的局域网 IPv4 地址。")};
-            if (!port || *port < 1 || *port > 65535) throw Error{tr(L"The UDP port must be a whole number from 1 to 65535.", L"UDP 端口必须是 1 到 65535 之间的整数。")};
-            auto config = store_.connection();
-            store_.saveAddress(address);
-            config.port = *port;
-            store_.saveConnection(config);
-            setText(Address, address);
-            setText(Port, std::to_wstring(*port));
-            tell(tr(L"Saved. Enter the same IP address and port on the headset.", L"已保存。请在头显填写同样的 IP 和端口。"));
-            break;
-        }
         case Register: startRegistration(false); break;
         case Remove: startRegistration(true); break;
         default: break;
@@ -1116,14 +1109,12 @@ LRESULT CALLBACK Window::inputProc(HWND window, UINT msg, WPARAM wparam, LPARAM 
     if (msg == WM_MOUSEWHEEL && (!isCombo(controlId) || !SendMessageW(window, CB_GETDROPPEDSTATE, 0, 0))) {
         return SendMessageW(app.view_, msg, wparam, lparam);
     }
-    const bool editEnter = controlId == Address || controlId == Port ||
-        std::ranges::any_of(numbers, [controlId](const Numeric& number) { return controlId == number.id; });
+    const bool editEnter = std::ranges::any_of(numbers, [controlId](const Numeric& number) { return controlId == number.id; });
     if (editEnter && msg == WM_GETDLGCODE && lparam &&
         reinterpret_cast<MSG*>(lparam)->wParam == VK_RETURN)
         return DefSubclassProc(window, msg, wparam, lparam) | DLGC_WANTMESSAGE;
     if (editEnter && msg == WM_KEYDOWN && wparam == VK_RETURN) {
-        if (controlId == Port || controlId == Address) app.dispatch(SaveConnection, BN_CLICKED);
-        else app.runAction([&] { app.commitNumber(controlId); });
+        app.runAction([&] { app.commitNumber(controlId); });
         return 0;
     }
     if (editEnter && msg == WM_CHAR && wparam == L'\r') return 0;
@@ -1346,20 +1337,18 @@ void Window::verify(const fs::path& output) {
             L"Savitzky-Golay did not select a valid window.");
     selected(Rotation, 9);
     dispatch(Rotation, CBN_SELCHANGE);
-    setText(Address, L"192.168.255.255");
-    setText(Port, L"65535");
-    require(validAddress(text(item(Address))) && !validAddress(L"127.0.0.1") &&
-            parseNumber<unsigned>(text(item(Port))) == 65535u, L"Address/port validation failed.");
     switchPage(Connection);
-    dispatch(SaveConnection, BN_CLICKED);
-    require(store_.address() == text(item(Address)) && store_.connection().port == 65535u,
-            L"IP and port settings did not round-trip.");
+    require(!text(item(ComputerName)).empty() && store_.connection().port == initial.port &&
+            std::ranges::none_of(controls_, [](const auto& entry) {
+                return entry.second.group == Connection && entry.second.hwnd &&
+                    (GetWindowLongPtrW(entry.second.hwnd, GWL_EXSTYLE) & WS_EX_CLIENTEDGE);
+            }), L"Connection settings should be discovered without editable address fields.");
     pico::ConnectionSettings legacy;
     pico::Key legacyKey{};
     require(pico::readConnectionSettings(store_.root / pico::legacySettingsFile, legacy, &legacyKey) &&
             legacy.port == initial.port && legacy.roles == initial.roles && legacy.revision == initial.revision,
             L"Legacy recovery settings changed.");
-    const auto status = Status{"xr_error", pico::roleMask, -123456, -1, 4, 240, 120, false};
+    const auto status = Status{"xr_error", pico::roleMask, -123456, -1, 4, 240, 120, true, true, Status::Discovery::Ready};
     const auto checkLayout = [&](UINT dpi, int wide, int tall) {
         scroll_ = 0;
         dpi_ = dpi;
@@ -1435,14 +1424,16 @@ void Window::verify(const fs::path& output) {
                 text(item(NavFilter)) == (chinese ? L"滤波与插帧" : L"Filters") &&
                 choiceText(item(Profile), 4) == (chinese ? L"顺滑动作" : L"Smooth motion"),
                 L"Language choice did not update the menu and controls.");
-        require(text(item(Port)) == L"65535" && filters_ == currentFilters && selection(Position) == 7,
+        require(store_.connection().port == initial.port && filters_ == currentFilters && selection(Position) == 7,
                 L"Changing language modified the user's controls or filters.");
         showStatus(status);
         require(text(item(SummaryValue)) == (chinese ? L"OpenXR 错误" : L"OpenXR error"),
                 L"Driver status was not localized.");
-        tell(tr(L"If you change PC or port, enter the new IP and port in Edit PC connection on the headset. "
+        require(text(item(DiscoveryState)) == (chinese ? L"局域网可发现" : L"Discoverable on the local network"),
+                L"LAN discovery status was not localized.");
+        tell(tr(L"Find your computer on the headset to start forwarding. "
                 L"Assign game roles in SteamVR's Manage Trackers settings.",
-                L"更换地址、端口或电脑时，在头显 Bridge 的「修改电脑连接」中填写新的 IP 和端口。"
+                L"在头显上发现并连接电脑后开始转发。"
                 L"在 SteamVR 的「管理追踪器」里分配游戏角色。"));
         checkLayout(nativeDpi, 1032, 735);
         checkLayout(nativeDpi, 520, 400);

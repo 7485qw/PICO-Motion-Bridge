@@ -3,11 +3,6 @@ package io.picotrackers.motionbridge;
 import android.content.Context;
 import android.content.SharedPreferences;
 
-import java.io.BufferedReader;
-import java.io.IOException;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
-
 final class ComputerConnection {
     static final int DEFAULT_PORT = 47982;
     final String address;
@@ -38,7 +33,7 @@ final class ComputerConnection {
     }
 
     private static ComputerConnection readEndpoint(String stored) {
-        // Migrate the IP and port from an old saved code or a previously prefilled asset.
+        // Retain the previous endpoint for foreground-service recovery across an upgrade.
         int slash = stored.indexOf('/');
         String endpoint = slash < 0 ? stored : stored.substring(0, slash);
         int colon = endpoint.indexOf(':');
@@ -61,13 +56,7 @@ final class ComputerConnection {
             previous.save(context);
             return previous;
         }
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
-                context.getAssets().open("bridge-default.txt"), StandardCharsets.US_ASCII))) {
-            String line = reader.readLine();
-            return line == null ? null : readEndpoint(line);
-        } catch (IOException ignored) {
-            return null;
-        }
+        return null;
     }
 
     void save(Context context) {

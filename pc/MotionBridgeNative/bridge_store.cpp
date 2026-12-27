@@ -1,8 +1,5 @@
-#include <winsock2.h>
-#include <ws2tcpip.h>
 #include <windows.h>
 #include <bcrypt.h>
-#include <iphlpapi.h>
 #include <shlobj.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Data.Json.h>
@@ -253,52 +250,9 @@ Status Store::status() const {
     return {entries[0], number<unsigned>(entries[1]) & pico::roleMask, number<int>(entries[2]),
         number(entries[3], -1), number<int>(entries[4]),
         entries.size() > 6 ? number<int>(entries[6]) : 0, entries.size() > 7 ? number<int>(entries[7]) : 0,
-        entries.size() > 8 && entries[8] == "filter-v1", entries.size() > 9 && entries[9] == "lan-v1"};
-}
-
-bool validAddress(const std::wstring& address) {
-    IN_ADDR value{};
-    if (InetPtonW(AF_INET, address.c_str(), &value) != 1) return false;
-    wchar_t canonical[INET_ADDRSTRLEN]{};
-    const auto first = value.S_un.S_un_b.s_b1;
-    return InetNtopW(AF_INET, &value, canonical, INET_ADDRSTRLEN) && address == canonical &&
-        first > 0 && first != 127 && first < 224;
-}
-
-std::wstring Store::address() const {
-    const auto saved = widen(trim(read(root / L"address.txt")));
-    if (validAddress(saved)) return saved;
-    ULONG size = 16'384;
-    std::vector<std::byte> storage(size);
-    constexpr ULONG flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST |
-        GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        auto* adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(storage.data());
-        const auto result = GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &size);
-        if (result == ERROR_BUFFER_OVERFLOW) {
-            storage.resize(size);
-            continue;
-        }
-        if (result != NO_ERROR) break;
-        for (auto* nic = adapters; nic; nic = nic->Next) {
-            if (nic->OperStatus != IfOperStatusUp || !nic->FirstGatewayAddress) continue;
-            for (auto* ip = nic->FirstUnicastAddress; ip; ip = ip->Next) {
-                if (!ip->Address.lpSockaddr || ip->Address.lpSockaddr->sa_family != AF_INET) continue;
-                const auto* socket = reinterpret_cast<const sockaddr_in*>(ip->Address.lpSockaddr);
-                wchar_t value[INET_ADDRSTRLEN]{};
-                if (InetNtopW(AF_INET, &socket->sin_addr, value, INET_ADDRSTRLEN) && validAddress(value)) return value;
-            }
-        }
-        break;
-    }
-    return {};
-}
-
-void Store::saveAddress(const std::wstring& address) const {
-    if (!validAddress(address)) throw Error{tr(L"Enter a valid LAN IPv4 address.", L"请输入有效的局域网 IPv4 地址。")};
-    std::string ascii;
-    for (const auto ch : address) ascii += static_cast<char>(ch);
-    atomicWrite(root / L"address.txt", ascii + "\n");
+        entries.size() > 8 && entries[8] == "filter-v1", entries.size() > 9 && entries[9] == "lan-v1",
+        entries.size() <= 10 ? Status::Discovery::Unknown :
+            entries[10] == "discovery-ready" ? Status::Discovery::Ready : Status::Discovery::Unavailable};
 }
 
 std::string Store::language() const {

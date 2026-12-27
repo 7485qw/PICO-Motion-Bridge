@@ -10,6 +10,7 @@ import android.os.SystemClock;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.List;
 
 public final class ForwardingSmoke extends Instrumentation {
     private Bundle options;
@@ -36,6 +37,26 @@ public final class ForwardingSmoke extends Instrumentation {
             Field poseHz = field(current.getType(), "poseHz");
             Field pc = field(current.getType(), "pc");
             String expectedAddress = options.getString("pcAddress");
+            if ("true".equals(options.getString("discover"))) {
+                Class<?> finder = app.getClassLoader().loadClass(app.getPackageName() + ".PcDiscovery");
+                Method find = finder.getDeclaredMethod("find", Context.class);
+                find.setAccessible(true);
+                List<?> computers = (List<?>) find.invoke(null, app);
+                Object selected = null;
+                for (Object computer : computers) {
+                    Object endpoint = field(computer.getClass(), "connection").get(computer);
+                    if (expectedAddress.equals(field(endpoint.getClass(), "address").get(endpoint)) &&
+                            field(endpoint.getClass(), "port").getInt(endpoint) == Integer.parseInt(options.getString("pcPort"))) {
+                        selected = endpoint;
+                        break;
+                    }
+                }
+                if (selected == null) throw new AssertionError("The headset did not discover the test PC");
+                Method save = selected.getClass().getDeclaredMethod("save", Context.class);
+                save.setAccessible(true);
+                save.invoke(selected, app);
+                result.putString("discovery", "verified (" + computers.size() + " PC(s))");
+            }
             if (expectedAddress != null) {
                 Class<?> connection = app.getClassLoader().loadClass(app.getPackageName() + ".ComputerConnection");
                 Method load = connection.getDeclaredMethod("load", Context.class);

@@ -24,6 +24,7 @@ struct Status {
     int output = 0;
     bool filterDriver = false;
     bool lanDriver = false;
+    enum class Discovery { Unknown, Ready, Unavailable } discovery = Discovery::Unknown;
 };
 
 struct Store {
@@ -37,14 +38,11 @@ struct Store {
     pico::FilterSettings filters() const;
     void saveFilters(const pico::FilterSettings& config) const;
     Status status() const;
-    std::wstring address() const;
-    void saveAddress(const std::wstring& address) const;
     std::string language() const;
     void saveLanguage(std::string_view language) const;
     void registerDriver(bool remove) const;
 };
 
-bool validAddress(const std::wstring& address);
 std::string decimal(float value);
 std::wstring widen(std::string_view value);
 }
