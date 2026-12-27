@@ -16,6 +16,7 @@ import java.net.InetAddress;
 import java.net.SocketTimeoutException;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -26,10 +27,12 @@ final class PcDiscovery {
     static final class Computer {
         final String name;
         final ComputerConnection connection;
+        final boolean standby;
 
-        Computer(String name, ComputerConnection connection) {
+        Computer(String name, ComputerConnection connection, boolean standby) {
             this.name = name;
             this.connection = connection;
+            this.standby = standby;
         }
     }
 
@@ -61,9 +64,20 @@ final class PcDiscovery {
                     (byte) (broadcast >>> 8), (byte) broadcast}));
         }
 
+        return scan(destinations, addresses, null);
+    }
+
+    static boolean standby(ComputerConnection endpoint) throws IOException {
+        return scan(Collections.singleton(InetAddress.getByName(endpoint.address)), Collections.emptyList(), endpoint)
+                .stream().anyMatch(pc -> pc.standby);
+    }
+
+    private static List<Computer> scan(Set<InetAddress> destinations, List<LinkAddress> addresses,
+                                       ComputerConnection target) throws IOException {
         byte[] nonce = new byte[DiscoveryPacket.NONCE_SIZE];
         new SecureRandom().nextBytes(nonce);
-        byte[] query = DiscoveryPacket.query(nonce);
+        byte[] query = DiscoveryPacket.query(nonce, false);
+        byte[] legacyQuery = DiscoveryPacket.query(nonce, true);
         byte[] buffer = new byte[DiscoveryPacket.MAX_SIZE + 1];
         DatagramPacket incoming = new DatagramPacket(buffer, buffer.length);
         Map<String, Computer> computers = new LinkedHashMap<>();
@@ -72,12 +86,13 @@ final class PcDiscovery {
             // headset policy may forbid explicitly binding to a physical network.
             socket.setBroadcast(true);
             socket.setSoTimeout(130);
-            long end = SystemClock.elapsedRealtime() + 2100;
+            long end = SystemClock.elapsedRealtime() + (target == null ? 2100 : 490);
             long nextSend = 0;
             while (SystemClock.elapsedRealtime() < end && !Thread.currentThread().isInterrupted()) {
                 long now = SystemClock.elapsedRealtime();
                 if (now >= nextSend) {
                     send(socket, query, destinations);
+                    if (target == null) send(socket, legacyQuery, destinations);
                     nextSend = now + 450;
                 }
                 incoming.setLength(buffer.length);
@@ -87,15 +102,19 @@ final class PcDiscovery {
                     continue;
                 }
                 int sourcePort = incoming.getPort();
-                if ((sourcePort != DiscoveryPacket.PRIMARY_PORT && sourcePort != DiscoveryPacket.FALLBACK_PORT) ||
-                        !onSubnet(incoming.getAddress(), addresses)) continue;
+                if (sourcePort != DiscoveryPacket.PRIMARY_PORT && sourcePort != DiscoveryPacket.FALLBACK_PORT) continue;
+                if (target == null ? !onSubnet(incoming.getAddress(), addresses) :
+                        !destinations.contains(incoming.getAddress())) continue;
                 DiscoveryPacket response = DiscoveryPacket.parse(buffer, incoming.getLength(), nonce);
                 if (response == null) continue;
                 ComputerConnection endpoint = ComputerConnection.parse(incoming.getAddress().getHostAddress(),
                         Integer.toString(response.port));
-                if (endpoint == null) continue;
+                if (endpoint == null || (target != null && target.port != endpoint.port)) continue;
                 String key = endpoint.address + ":" + endpoint.port;
-                if (computers.size() < 32) computers.putIfAbsent(key, new Computer(response.name, endpoint));
+                Computer prior = computers.get(key);
+                if ((prior == null && computers.size() < 32) || (prior != null && prior.standby && !response.standby))
+                    computers.put(key, new Computer(response.name, endpoint, response.standby));
+                if (target != null && !response.standby) break;
             }
         }
         return new ArrayList<>(computers.values());

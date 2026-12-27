@@ -6,8 +6,9 @@ import java.util.Arrays;
 public final class DiscoveryPacketTest {
     public static void main(String[] args) {
         byte[] nonce = {0, 1, 2, 3, 4, 5, 6, 7};
-        byte[] query = DiscoveryPacket.query(nonce);
-        require(query.length == 16 && ascii(query, 0, 8).equals("PMBFind1"));
+        byte[] query = DiscoveryPacket.query(nonce, false);
+        require(query.length == 16 && ascii(query, 0, 8).equals("PMBFind2"));
+        require(ascii(DiscoveryPacket.query(nonce, true), 0, 8).equals("PMBFind1"));
         require(Arrays.equals(Arrays.copyOfRange(query, 8, query.length), nonce));
 
         byte[] wire = new byte[DiscoveryPacket.MAX_SIZE + 1];
@@ -19,13 +20,23 @@ public final class DiscoveryPacketTest {
         System.arraycopy(name, 0, wire, 18, name.length);
         int length = 18 + name.length;
         DiscoveryPacket reply = DiscoveryPacket.parse(wire, length, nonce);
-        require(reply != null && reply.port == 47982 && reply.name.equals("测试 PC"));
+        require(reply != null && reply.port == 47982 && reply.name.equals("测试 PC") && !reply.standby);
         require(DiscoveryPacket.parse(wire, 17, nonce) == null);
         require(DiscoveryPacket.parse(wire, wire.length, nonce) == null);
         wire[9] = 42;
         require(DiscoveryPacket.parse(wire, length, nonce) == null);
         wire[9] = 1;
         wire[0] = 'X';
+        require(DiscoveryPacket.parse(wire, length, nonce) == null);
+        wire[0] = 'P';
+        wire[7] = '2';
+        System.arraycopy(name, 0, wire, 19, name.length);
+        ++length;
+        wire[18] = 0;
+        require(DiscoveryPacket.parse(wire, length, nonce).standby);
+        wire[18] = 1;
+        require(!DiscoveryPacket.parse(wire, length, nonce).standby);
+        wire[18] = 2;
         require(DiscoveryPacket.parse(wire, length, nonce) == null);
         System.out.println("Android LAN discovery packet checks passed.");
     }

@@ -50,7 +50,9 @@
     <string name="notification_pc_received">PC receiving</string>
     <string name="discovery_error">Could not search the local network. Check the headset network and try again.</string>
     <string name="find_pc">Find a PC</string>
-    <string name="no_pc">No PC found. Start SteamVR with the current Motion Bridge driver and make sure both devices are on the same LAN.</string>
+    <string name="no_pc">No PC found. Open Motion Bridge on the PC and make sure both devices are on the same LAN.</string>
+    <string name="pc_standby">Connected to PC · Waiting for SteamVR</string>
+    <string name="pc_standby_list">Ready to connect before SteamVR starts</string>
     <string name="search_again">Search again</string>
     <string name="searching_pc">Searching for computers on your LAN…</string>
     <string name="select_pc">Select your PC to connect and start forwarding.</string>

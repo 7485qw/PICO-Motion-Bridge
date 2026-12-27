@@ -2,12 +2,11 @@
 #define NOMINMAX
 #include <winsock2.h>
 #include <windows.h>
-#include <iphlpapi.h>
 
 #include "openvr_driver.h"
 #include "alignment.hpp"
 #include "connection_settings.hpp"
-#include "discovery.hpp"
+#include "discovery_win.hpp"
 #include "pose_filter.hpp"
 
 #include <array>
@@ -28,39 +27,6 @@ struct Settings : pico::ConnectionSettings {
     pico::Key key = pico::lanChecksumSeed;
     bool lan = true;
 };
-
-bool onLink(const sockaddr_in& peer) {
-    const auto first = ntohl(peer.sin_addr.s_addr) >> 24;
-    if (!first || first >= 224) return false;
-    MIB_IPFORWARDROW route{};
-    return GetBestRoute(peer.sin_addr.s_addr, 0, &route) == NO_ERROR && route.dwForwardType == MIB_IPROUTE_TYPE_DIRECT;
-}
-
-SOCKET listenUdp(uint16_t port) {
-    const auto handle = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (handle == INVALID_SOCKET) return handle;
-    u_long nonblocking = 1;
-    int exclusive = 1;
-    sockaddr_in local{};
-    local.sin_family = AF_INET;
-    local.sin_port = htons(port);
-    if (!setsockopt(handle, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
-                    reinterpret_cast<const char*>(&exclusive), sizeof(exclusive)) &&
-        !ioctlsocket(handle, FIONBIO, &nonblocking) &&
-        !bind(handle, reinterpret_cast<const sockaddr*>(&local), sizeof(local))) return handle;
-    closesocket(handle);
-    return INVALID_SOCKET;
-}
-
-std::string discoveryName() {
-    wchar_t name[MAX_COMPUTERNAME_LENGTH + 1]{};
-    DWORD length = static_cast<DWORD>(std::size(name));
-    if (!GetComputerNameW(name, &length)) return {};
-    char utf8[pico::discovery::maxNameSize]{};
-    const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, static_cast<int>(length),
-        utf8, static_cast<int>(std::size(utf8)), nullptr, nullptr);
-    return size > 0 ? std::string(utf8, size) : std::string{};
-}
 
 pico::Pose fromMatrix(const vr::HmdMatrix34_t& matrix) {
     const auto& m = matrix.m;
@@ -183,12 +149,11 @@ public:
             std::filesystem::create_directories(root_, error);
         }
         vr::VRDriverLog()->Log("PICO Steam Link tracking driver initialized");
-        discoveryName_ = discoveryName();
         return vr::VRInitError_None;
     }
     void Cleanup() override {
         closeReceiver();
-        closeDiscovery();
+        discovery_.close();
         for (auto& device : devices_) device.reset();
         for (auto& object : objects_) object = {};
         if (!root_.empty()) {
@@ -216,8 +181,8 @@ public:
             nextConfig_ = now + 250ms;
         }
         const auto received = receive(now);
-        if (discovery_ != INVALID_SOCKET && now >= nextDiscovery_) {
-            replyToDiscovery();
+        if (discovery_.active() && now >= nextDiscovery_) {
+            discovery_.poll();
             nextDiscovery_ = now + 40ms;
         }
         const bool online = lastPacket_ != Clock::time_point{} && now - lastPacket_ <= 350ms;
@@ -364,7 +329,7 @@ private:
                 value.lan = false;
         }
         if (value.port != settings_.port || value.lan != settings_.lan || value.key != settings_.key) {
-            closeDiscovery();
+            discovery_.close();
             closeReceiver();
             lastPacket_ = {};
             currentStream_ = 0;
@@ -379,42 +344,14 @@ private:
             resetFilters();
         }
         settings_ = value;
-        if (receiver_ == INVALID_SOCKET) receiver_ = listenUdp(static_cast<uint16_t>(value.port));
-        if (settings_.lan && receiver_ != INVALID_SOCKET && discovery_ == INVALID_SOCKET) {
-            discovery_ = listenUdp(pico::discovery::primaryPort);
-            if (discovery_ == INVALID_SOCKET) discovery_ = listenUdp(pico::discovery::fallbackPort);
-        }
+        if (receiver_ == INVALID_SOCKET) receiver_ = pico::listenUdp(static_cast<uint16_t>(value.port));
+        if (settings_.lan && receiver_ != INVALID_SOCKET) \
+            discovery_.open(static_cast<uint16_t>(value.port), pico::discovery::Availability::DriverReady);
     }
 
     void closeReceiver() {
         if (receiver_ != INVALID_SOCKET) closesocket(receiver_);
         receiver_ = INVALID_SOCKET;
-    }
-
-    void closeDiscovery() {
-        if (discovery_ != INVALID_SOCKET) closesocket(discovery_);
-        discovery_ = INVALID_SOCKET;
-    }
-
-    void replyToDiscovery() {
-        using namespace pico::discovery;
-        for (int i = 0; i < 8; ++i) {
-            Query query{};
-            sockaddr_in peer{};
-            int peerSize = sizeof(peer);
-            const int count = recvfrom(discovery_, query.data(), static_cast<int>(query.size()), 0,
-                reinterpret_cast<sockaddr*>(&peer), &peerSize);
-            if (count == SOCKET_ERROR) {
-                if (WSAGetLastError() == WSAEMSGSIZE) continue;
-                break;
-            }
-            if (count != static_cast<int>(query.size())) continue;
-            Reply reply{};
-            const auto size = buildReply(reply, query, static_cast<uint16_t>(settings_.port), discoveryName_);
-            if (!size || !onLink(peer)) continue;
-            sendto(discovery_, reply.data(), static_cast<int>(size), 0,
-                   reinterpret_cast<const sockaddr*>(&peer), peerSize);
-        }
     }
 
     bool receive(Clock::time_point now) {
@@ -436,7 +373,7 @@ private:
                 const uint32_t delta = incoming.sequence - packet_.sequence;
                 if (!delta || delta >= 0x80000000u) continue;
                 if (settings_.lan && (peer.sin_addr.s_addr != sender_.sin_addr.s_addr || peer.sin_port != sender_.sin_port)) {
-                    if (now - lastPacket_ < 350ms || !onLink(peer)) continue;
+                    if (now - lastPacket_ < 350ms || !pico::onLink(peer)) continue;
                     sender_ = peer;
                 }
             } else {
@@ -444,7 +381,7 @@ private:
                 bool seen = false;
                 for (auto stream : retired_) seen |= stream == incoming.streamId;
                 if (seen) continue;
-                if (settings_.lan && !onLink(peer)) continue;
+                if (settings_.lan && !pico::onLink(peer)) continue;
                 retired_[retiredIndex_++ % retired_.size()] = currentStream_;
                 currentStream_ = incoming.streamId;
                 sender_ = peer;
@@ -496,7 +433,7 @@ private:
         status << name << '\n' << tracked << '\n' << (online ? packet_.xrResult : 0) << '\n'
                << physical << '\n' << objects << '\n' << (online ? packet_.bodyMessage : -1) << '\n'
                << inputHz << '\n' << outputHz << "\nfilter-v1\nlan-v1\n"
-               << (discovery_ == INVALID_SOCKET ? "discovery-unavailable\n" : "discovery-ready\n");
+               << (!discovery_.active() ? "discovery-unavailable\n" : "discovery-ready\n");
         status.close();
         if (status) MoveFileExW(pending.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING);
     }
@@ -505,8 +442,7 @@ private:
     Settings settings_{{0}};
     pico::FilterSettings filters_;
     SOCKET receiver_ = INVALID_SOCKET;
-    SOCKET discovery_ = INVALID_SOCKET;
-    std::string discoveryName_;
+    pico::discovery::Responder discovery_;
     Clock::time_point nextConfig_{}, nextStatus_{}, lastPacket_{}, nextAck_{};
     Clock::time_point nextDiscovery_{};
     Clock::time_point lastStats_{};

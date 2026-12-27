@@ -11,6 +11,9 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
+
+import java.io.IOException;
 
 public final class BridgeService extends Service {
     static final String START = "io.picotrackers.motionbridge.START";
@@ -20,7 +23,9 @@ public final class BridgeService extends Service {
     static volatile Snapshot current = Snapshot.idle();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private Worker worker;
+    private Thread presence;
     private PowerManager.WakeLock wake;
+    private static volatile long standbyUntil;
 
     static final class Snapshot {
         final int stage, state, result, joints, objects, physical, hz, tracking, message, poseHz;
@@ -97,6 +102,7 @@ public final class BridgeService extends Service {
     @Override public int onStartCommand(Intent intent, int flags, int id) {
         if (intent != null && STOP.equals(intent.getAction())) {
             setWanted(false);
+            stopPresence();
             current = Snapshot.idle();
             if (worker != null) worker.interrupt();
             else stopSelf();
@@ -125,10 +131,13 @@ public final class BridgeService extends Service {
         worker = new Worker(connection);
         alive = true;
         worker.start();
+        presence = new Thread(() -> watchPresence(connection), "PicoPcPresence");
+        presence.start();
         return START_STICKY;
     }
 
     @Override public void onDestroy() {
+        stopPresence();
         if (worker != null) {
             worker.interrupt();
             current = Snapshot.idle();
@@ -152,6 +161,41 @@ public final class BridgeService extends Service {
 
     static boolean active() { return alive; }
     private static volatile boolean alive;
+
+    static void selectComputer(boolean standby) {
+        standbyUntil = standby ? SystemClock.elapsedRealtime() + 5000 : 0;
+    }
+
+    static boolean waitingForSteamVr() {
+        return alive && !current.pc && SystemClock.elapsedRealtime() < standbyUntil;
+    }
+
+    private void stopPresence() {
+        if (presence != null) presence.interrupt();
+        presence = null;
+        standbyUntil = 0;
+    }
+
+    private void watchPresence(ComputerConnection connection) {
+        Thread thread = Thread.currentThread();
+        while (!thread.isInterrupted()) {
+            boolean standby = false;
+            if (!current.pc) {
+                try {
+                    standby = PcDiscovery.standby(connection);
+                } catch (IOException | SecurityException ignored) {
+                    // A disconnected PC or blocked local network is shown as unconfirmed.
+                }
+            }
+            if (thread.isInterrupted()) return;
+            selectComputer(standby);
+            try {
+                Thread.sleep(2000);
+            } catch (InterruptedException stopped) {
+                return;
+            }
+        }
+    }
 
     final class Worker extends Thread {
         private final ComputerConnection connection;
@@ -197,8 +241,9 @@ public final class BridgeService extends Service {
                 notificationLanguage = AppLanguage.localize(BridgeService.this);
             }
             Context language = notificationLanguage;
-            String notice = language.getString(value.headline()) +
-                    (pc ? " · " + language.getString(R.string.notification_pc_received) : "");
+            String notice = waitingForSteamVr() ? language.getString(R.string.pc_standby) :
+                    language.getString(value.headline()) +
+                            (pc ? " · " + language.getString(R.string.notification_pc_received) : "");
             String status = notice + " (XR " + state + ", result " + result + ", tracking " + tracking +
                     ", joints " + joints + ", objects " + objects + ", head " + head + ")";
             if (!status.equals(previousNotice)) {

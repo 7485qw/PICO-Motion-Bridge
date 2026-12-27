@@ -1,4 +1,4 @@
-#include <windows.h>
+#include "../../src/discovery_win.hpp"
 #include <commctrl.h>
 #include <shellapi.h>
 
@@ -141,6 +141,8 @@ public:
         : module_(module), store_(std::move(store)), testing_(testing) {}
     ~Window() {
         if (IsWindow(hwnd_)) DestroyWindow(hwnd_);
+        discovery_.close();
+        if (discoveryWinsock_) WSACleanup();
         for (auto font : fonts_) if (font) DeleteObject(font);
         DeleteObject(paperBrush_);
     }
@@ -210,6 +212,7 @@ private:
     bool commitNumber(int id);
     void changeFilter(int id);
     void updateStatus();
+    void pollDiscovery();
     void showStatus(const Status& status);
     void tell(const std::wstring& message);
     void startRegistration(bool remove);
@@ -231,6 +234,9 @@ private:
     int scroll_ = 0, documentHeight_ = 0, wheelDelta_ = 0;
     bool built_ = false, layingOut_ = false, updating_ = false, closing_ = false, closeAfterRegistration_ = false;
     bool activeTracking_ = false;
+    bool discoveryWinsock_ = false;
+    uint16_t discoveryPosePort_ = pico::defaultPort;
+    pico::discovery::Responder discovery_;
     std::vector<RECT> cards_;
     FilterSettings filters_, savedFilters_;
     std::array<POINT, 48> history_{};
@@ -261,6 +267,15 @@ void Window::create(int show) {
     SetWindowPos(view_, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
     setFonts();
     const auto connection = store_.connection();
+    discoveryPosePort_ = static_cast<uint16_t>(connection.port);
+    if (!testing_) {
+        WSADATA winsock{};
+        discoveryWinsock_ = WSAStartup(MAKEWORD(2, 2), &winsock) == 0;
+        if (discoveryWinsock_) {
+            discovery_.open(discoveryPosePort_, pico::discovery::Availability::Standby);
+            SetTimer(hwnd_, 2, 60, nullptr);
+        }
+    }
     applyRoles(connection.roles, false);
     savedFilters_ = store_.filters();
     loadFilters(savedFilters_);
@@ -325,7 +340,7 @@ void Window::checkbox(int id, Page page, std::wstring_view value) {
 
 void Window::buildControls() {
     label(Title, Root, L"PICO Motion Bridge", Face::Title);
-    label(Version, Root, L"Windows 1.4.0", Face::Small, Tone::Secondary);
+    label(Version, Root, L"Windows 1.4.1", Face::Small, Tone::Secondary);
     button(NavTracking, Root, tr(L"Trackers", L"追踪器"));
     button(NavFilter, Root, tr(L"Filters", L"滤波与插帧"));
     button(NavConnection, Root, tr(L"Connection && driver", L"连接与驱动"));
@@ -388,8 +403,9 @@ void Window::buildControls() {
     const auto name = GetComputerNameW(host, &hostLength) ? host : tr(L"Motion Bridge PC", L"Motion Bridge 电脑");
     label(ComputerName, Connection, std::wstring(tr(L"PC name: ", L"电脑名称：")) + name);
     label(DiscoveryState, Connection, L"");
-    label(NetworkDetail, Connection, tr(L"On the headset, open Find a PC and select this computer. Keep both devices on the same LAN.",
-          L"在头显上打开「发现电脑」并选择这台电脑。请让两台设备连接同一局域网。"),
+    label(NetworkDetail, Connection, tr(L"Keep this console open, then select this computer in Find a PC on the headset. "
+          L"You can start Steam Link afterward.",
+          L"保持本控制台打开，在头显上点「发现电脑」并选择这台电脑，随后打开 Steam Link 即可。"),
           Face::Body, Tone::Secondary);
     label(DriverTitle, Connection, tr(L"SteamVR driver", L"SteamVR 驱动"), Face::Heading);
     button(Register, Connection, tr(L"Register driver", L"注册驱动"));
@@ -960,6 +976,10 @@ void Window::updateStatus() {
     }
 }
 
+void Window::pollDiscovery() {
+    if (discoveryWinsock_) discovery_.poll();
+}
+
 void Window::showStatus(const Status& status) {
     const bool previousAccent = activeTracking_;
     activeTracking_ = status.state == "tracking" || status.state == "objects";
@@ -981,14 +1001,11 @@ void Window::showStatus(const Status& status) {
     const wchar_t* discoveryStatus;
     if (status.discovery == Status::Discovery::Ready)
         discoveryStatus = tr(L"Discoverable on the local network", L"局域网可发现");
-    else if (status.state == "offline")
-        discoveryStatus = tr(L"Start SteamVR to enable discovery.", L"启动 SteamVR 后即可发现。");
-    else if (status.discovery == Status::Discovery::Unknown)
-        discoveryStatus = tr(L"Update the SteamVR driver and restart SteamVR to enable discovery.",
-                             L"请更新 SteamVR 驱动并重启 SteamVR，以启用发现功能。");
+    else if (discovery_.active())
+        discoveryStatus = tr(L"Discoverable now. Waiting for the SteamVR driver.", L"可发现，等待 SteamVR 驱动。");
     else
-        discoveryStatus = tr(L"Discovery unavailable. Check the driver and restart SteamVR.",
-                             L"发现服务不可用。请检查驱动并重启 SteamVR。");
+        discoveryStatus = tr(L"LAN discovery unavailable. Check the local network and other running bridge instances.",
+                             L"局域网发现不可用。请检查网络以及是否打开了其他桥接程序。");
     changed |= setText(DiscoveryState, discoveryStatus) && page_ == Connection;
     if (changed) layout();
     if (previousAccent != activeTracking_) InvalidateRect(item(SummaryValue), nullptr, TRUE);
@@ -1165,6 +1182,9 @@ LRESULT Window::handle(HWND window, UINT msg, WPARAM wparam, LPARAM lparam) {
         if (view_) return SendMessageW(view_, msg, wparam, lparam);
         break;
     case WM_TIMER:
+        if (wparam == 2) { pollDiscovery(); return 0; }
+        if (discoveryWinsock_ && !discovery_.active())
+            discovery_.open(discoveryPosePort_, pico::discovery::Availability::Standby);
         checkRegistration();
         if (IsWindow(window)) updateStatus();
         return 0;
@@ -1180,6 +1200,8 @@ LRESULT Window::handle(HWND window, UINT msg, WPARAM wparam, LPARAM lparam) {
         DestroyWindow(window);
         return 0;
     case WM_DESTROY:
+        KillTimer(window, 2);
+        discovery_.close();
         KillTimer(window, 1);
         PostQuitMessage(0);
         return 0;

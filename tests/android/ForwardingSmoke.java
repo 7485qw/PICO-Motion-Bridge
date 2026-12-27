@@ -36,6 +36,7 @@ public final class ForwardingSmoke extends Instrumentation {
             Field hz = field(current.getType(), "hz");
             Field poseHz = field(current.getType(), "poseHz");
             Field pc = field(current.getType(), "pc");
+            boolean handoff = "true".equals(options.getString("handoff"));
             String expectedAddress = options.getString("pcAddress");
             if ("true".equals(options.getString("discover"))) {
                 Class<?> finder = app.getClassLoader().loadClass(app.getPackageName() + ".PcDiscovery");
@@ -48,6 +49,8 @@ public final class ForwardingSmoke extends Instrumentation {
                     if (expectedAddress.equals(field(endpoint.getClass(), "address").get(endpoint)) &&
                             field(endpoint.getClass(), "port").getInt(endpoint) == Integer.parseInt(options.getString("pcPort"))) {
                         selected = endpoint;
+                        if (handoff && !field(computer.getClass(), "standby").getBoolean(computer))
+                            throw new AssertionError("The PC was not in pre-SteamVR standby");
                         break;
                     }
                 }
@@ -73,10 +76,26 @@ public final class ForwardingSmoke extends Instrumentation {
                     throw new AssertionError("Configured desktop endpoint did not survive the update");
                 result.putString("endpoint", "verified");
             }
-            for (int attempt = 0; attempt < 2; ++attempt) {
+            for (int attempt = 0; attempt < (handoff ? 1 : 2); ++attempt) {
                 runOnMainSync(() -> app.startForegroundService(start));
                 await(stage, current, 7, 8, 5000);
-                SystemClock.sleep(5500);
+                if (handoff) {
+                    Method waiting = bridge.getDeclaredMethod("waitingForSteamVr");
+                    waiting.setAccessible(true);
+                    SystemClock.sleep(5500);
+                    if (!Boolean.TRUE.equals(waiting.invoke(null)) || pc.getBoolean(current.get(null)))
+                        throw new AssertionError("Headset did not stay connected to the PC before SteamVR");
+                    Bundle stateBeforeDriver = new Bundle();
+                    stateBeforeDriver.putString("handoff", "waiting");
+                    sendStatus(2, stateBeforeDriver);
+                    long end = SystemClock.uptimeMillis() + 10000;
+                    while (!pc.getBoolean(current.get(null)) && SystemClock.uptimeMillis() < end) SystemClock.sleep(50);
+                    if (!pc.getBoolean(current.get(null)) || Boolean.TRUE.equals(waiting.invoke(null)))
+                        throw new AssertionError("Driver did not take over the existing session");
+                    result.putString("handoff", "automatic driver takeover");
+                } else {
+                    SystemClock.sleep(5500);
+                }
                 Object snapshot = current.get(null);
                 int actualStage = stage.getInt(snapshot);
                 if (actualStage != 7 && actualStage != 8)

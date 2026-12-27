@@ -28,7 +28,7 @@ if ((Get-FileHash -LiteralPath $aar).Hash -ne '8495A9CB5F792D53EFFBEE25825557227
 ./scripts/build-companion.ps1 -Ndk "$sdk/ndk/28.2.13676358" `
   -BuildTools "$sdk/build-tools/35.0.0" -AndroidJar "$sdk/platforms/android-35/android.jar" `
   -OpenXrAar $aar -Verify
-./scripts/package-release.ps1 -Source dist/MotionBridge-LAN -Output dist/PICO-Motion-Bridge-v1.4.0.zip
+./scripts/package-release.ps1 -Source dist/MotionBridge-LAN -Output dist/PICO-Motion-Bridge-v1.4.1.zip
 ```
 
 构建脚本会使用 `%LOCALAPPDATA%/PicoSteamLink` 下现有的 APK 签名，或在首次构建时生成本地签名。可用 `-SigningDirectory` 为开发指定单独的目录。Android 覆盖安装要求两次构建使用相同的签名。保留签名密钥库和口令文件供以后升级。\

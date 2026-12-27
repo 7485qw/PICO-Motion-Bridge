@@ -6,6 +6,7 @@
 #include "openvr_driver.h"
 #include "../src/connection_settings.hpp"
 #include "../src/discovery.hpp"
+#include "../src/discovery_win.hpp"
 #include "../src/protocol.hpp"
 
 #include <cassert>
@@ -87,7 +88,8 @@ int wmain(int argc, wchar_t** argv) {
     const std::wstring mode = argc > 3 ? argv[3] : L"";
     const bool live = mode == L"--headset";
     const bool fallback = mode == L"--discovery-fallback";
-    const bool lan = live || mode == L"--lan" || fallback;
+    const bool handoff = mode == L"--handoff";
+    const bool lan = live || mode == L"--lan" || fallback || handoff;
     assert(!live || argc == 5);
     assert(SetEnvironmentVariableW(L"LOCALAPPDATA", argv[2]));
     const auto settings = std::filesystem::path(argv[2]) / L"PicoSteamLink";
@@ -118,6 +120,23 @@ int wmain(int argc, wchar_t** argv) {
     std::ofstream(settings / L"settings.txt")
         << ntohs(endpoint.sin_port) << "\n0102030405060708090a0b0c0d0e0f10\n7\n0\n";
     if (lan) std::ofstream(settings / pico::lanSettingsFile) << ntohs(endpoint.sin_port) << "\n7\n0\n";
+    pico::discovery::Responder standby;
+    if (handoff) {
+        standby.open(ntohs(endpoint.sin_port), pico::discovery::Availability::Standby);
+        assert(standby.active());
+        auto waitAddress = endpoint;
+        waitAddress.sin_port = htons(pico::discovery::fallbackPort);
+        pico::discovery::Query query{'P','M','B','F','i','n','d','2',0,1,2,3,4,5,6,7};
+        assert(sendto(socketHandle, query.data(), static_cast<int>(query.size()), 0,
+                      reinterpret_cast<const sockaddr*>(&waitAddress), sizeof(waitAddress)) == query.size());
+        Sleep(50);
+        standby.poll();
+        pico::discovery::Reply waiting{};
+        const auto length = recv(socketHandle, waiting.data(), static_cast<int>(waiting.size()), 0);
+        assert(length >= static_cast<int>(pico::discovery::replyHeaderSize + 1));
+        assert(std::equal(pico::discovery::replyMagic2.begin(), pico::discovery::replyMagic2.end(), waiting.begin()));
+        assert(waiting[pico::discovery::replyHeaderSize] == 0);
+    }
     const auto& key = lan ? pico::lanChecksumSeed : legacyKey;
     HMODULE library = LoadLibraryW(argv[1]);
     assert(library);
@@ -185,6 +204,9 @@ int wmain(int argc, wchar_t** argv) {
         assert(std::equal(query.begin() + queryMagic.size(), query.end(), reply.begin() + replyMagic.size()));
         const auto advertised = (static_cast<uint8_t>(reply[querySize]) << 8) | static_cast<uint8_t>(reply[querySize + 1]);
         assert(advertised == ntohs(endpoint.sin_port));
+        query[7] = '2';
+        assert(search() >= static_cast<int>(replyHeaderSize + 1));
+        assert(std::equal(replyMagic2.begin(), replyMagic2.end(), reply.begin()) && reply[replyHeaderSize] == 1);
     } else {
         assert(noDiscoveryReply(replyLength));
     }
@@ -280,6 +302,7 @@ int wmain(int argc, wchar_t** argv) {
     Sleep(400);
     driver->RunFrame();
     assert(!runtime.poses[3].deviceIsConnected && !runtime.poses[3].poseIsValid);
+    standby.close();
     driver->Cleanup();
     FreeLibrary(library);
     closesocket(socketHandle);

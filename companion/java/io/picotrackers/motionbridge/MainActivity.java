@@ -137,10 +137,11 @@ public final class MainActivity extends Activity {
         BridgeService.Snapshot state = BridgeService.current;
         ComputerConnection connection = ComputerConnection.load(this);
         boolean active = BridgeService.active();
-        headline.setText(state.headline());
+        boolean standby = BridgeService.waitingForSteamVr();
+        headline.setText(standby ? R.string.pc_standby : state.headline());
         endpoint.setText(connection == null ? getString(R.string.connection_unset) :
                 getString(R.string.connection_endpoint, connection.address, connection.port) +
-                        (!active ? "" : "  ·  " + getString(state.pc ? R.string.pc_confirmed : R.string.pc_waiting)));
+                        (!active || standby ? "" : "  ·  " + getString(state.pc ? R.string.pc_confirmed : R.string.pc_waiting)));
         String physical = state.physical < 0 ? getString(R.string.unknown) : Integer.toString(state.physical);
         metrics.setText(getString(R.string.metrics, physical, state.joints, state.objects,
                 getString(state.head ? R.string.head_valid : R.string.head_waiting), state.hz, state.poseHz));
@@ -246,11 +247,14 @@ public final class MainActivity extends Activity {
                 if (computers.isEmpty()) return;
                 for (PcDiscovery.Computer pc : computers) {
                     String name = pc.name.isEmpty() ? getString(R.string.unnamed_pc) : pc.name;
-                    adapter.add(name + "  ·  " + pc.connection.address);
+                    adapter.add(name + "  ·  " + pc.connection.address +
+                            (pc.standby ? "\n" + getString(R.string.pc_standby_list) : ""));
                 }
                 list.setVisibility(View.VISIBLE);
                 list.setOnItemClickListener((parent, row, index, id) -> {
-                    computers.get(index).connection.save(this);
+                    PcDiscovery.Computer chosen = computers.get(index);
+                    chosen.connection.save(this);
+                    BridgeService.selectComputer(chosen.standby);
                     dialog.dismiss();
                     requestStart();
                 });
