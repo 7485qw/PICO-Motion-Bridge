@@ -25,6 +25,14 @@ struct Status {
     bool filterDriver = false;
     bool lanDriver = false;
     enum class Discovery { Unknown, Ready, Unavailable } discovery = Discovery::Unknown;
+    struct Motion {
+        unsigned rate = 0, delay = 0, jitterTenths = 0;
+        bool timed = false;
+        unsigned locks = 0;
+        std::array<unsigned, 4> sources{};
+        unsigned publisher = 0;
+        unsigned stride = 1;
+    } motion{};
 };
 
 struct Store {

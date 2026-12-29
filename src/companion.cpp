@@ -356,7 +356,7 @@ int run(const Diagnostics& ui, jobject context, Capture& capture, bool overlay, 
                 return fail(runtimeLost, result == XR_SESSION_LOSS_PENDING ? XR_ERROR_SESSION_LOST : result);
         }
         const bool poseAvailable = packet.headValid && (packet.validMask || packet.objectMask);
-        if (capture.sender.send(packet)) {
+        if (capture.sender.send(packet, time)) {
             ++frames;
             if (poseAvailable) ++poses;
         }

@@ -52,10 +52,10 @@ int main() {
     constexpr float hz = 35;
     constexpr float omega = 2 * pi * 1.2f;
     const char* names[] = {"Raw", "EMA", "One Euro", "Butterworth", "Average", "Weighted", "Median",
-                          "Savitzky", "Alpha-beta", "Kalman"};
+                          "Savitzky", "Alpha-beta", "Kalman", "Adaptive", "Spring"};
     std::cout << "Algorithm        Still RMS mm       Lag ms (1.2 Hz)   Max motion error m\n";
     std::cout << "35 Hz samples, 10 Hz cutoff/control, 5 samples, no explicit buffering or prediction.\n";
-    for (int algorithm = 0; algorithm < 10; ++algorithm) {
+    for (int algorithm = 0; algorithm <= int(FilterKind::Spring); ++algorithm) {
         FilterSettings opts;
         opts.position = opts.rotation = FilterKind(algorithm);
         opts.rejectSpikes = false;

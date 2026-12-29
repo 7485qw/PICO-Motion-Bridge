@@ -15,9 +15,9 @@ PICO Motion Bridge forwards PICO Motion Tracker poses to SteamVR while you strea
 3. Connect the headset and PC to the same trusted LAN. In the headset app, tap **Find a PC**, then select your computer by name. The headset can connect while SteamVR is closed.
 4. Open the official Steam Link app and start streaming. Face forward and stay still for about two seconds. Check the waist and feet under **Manage Trackers** in SteamVR, then calibrate in your game.
 
-The release includes Windows **1.4.1** and headset **1.1.1**. Once SteamVR loads the driver, it receives poses automatically and the Windows console can close. Both apps offer **Language / 语言** for English and Simplified Chinese. Available tracking points depend on the headset and tracker state.
+The release includes Windows **1.5.0** and headset **1.2.0**. Once SteamVR loads the driver, it receives poses automatically and the Windows console can close. Both apps offer **Language / 语言** for English and Simplified Chinese. Available tracking points depend on the headset and tracker state.
 
-Configure up to 14 body tracking points, filters, buffered interpolation, and short prediction in the Windows console. Object tracking mode can forward up to three visible objects. Discovery and pose forwarding use unauthenticated UDP on the local subnet, so use a trusted LAN.
+Under **Filters**, choose **Everyday · Auto** for adaptive timing and 80% foot lock, **Dance** for quick steps, or **Standing** for stronger contact. Compare raw and processed motion on the live graph. Windows supports up to 14 body tracking points. Object tracking mode can forward up to three visible objects. Discovery and pose forwarding use unauthenticated UDP on the local subnet, so use a trusted LAN.
 
 ### Source layout
 
@@ -43,9 +43,9 @@ Project code is available under the [MIT License](LICENSE). See the [third-party
 3. 让电脑和头显连接同一个可信局域网。在头显 Bridge 点「发现电脑」，从列表选择电脑名称。SteamVR 尚未启动时也可以先连接。
 4. 切到官方 Steam Link 开始串流，戴着头显面朝前静止约两秒。随后在 SteamVR 的「管理追踪器」里检查腰部和双脚，并按游戏要求校准。
 
-当前版本为 Windows **1.4.1** 和头显 **1.1.1**。SteamVR 加载驱动后会自动接收姿态，此时可以关闭 Windows 控制台。两端均可在「Language / 语言」中切换英文或简体中文。有效追踪点由头显运行时和设备状态决定。
+当前版本为 Windows **1.5.0** 和头显 **1.2.0**。SteamVR 加载驱动后会自动接收姿态，此时可以关闭 Windows 控制台。两端均可在「Language / 语言」中切换英文或简体中文。有效追踪点由头显运行时和设备状态决定。
 
-Windows 控制台可配置 14 个身体关节点、滤波、插值及短时预测。头显物体追踪模式可发送最多 3 个独立物体。自动发现和姿态转发使用没有身份认证的本地子网 UDP，请在可信局域网使用。
+在「滤波与插帧」里选「日常 · 智能跟随」即可启用智能插帧与 80% 锁脚。快节奏舞蹈可选「跳舞 · 快速跟脚」，站稳仍有滑移时选「站立 · 强力锁脚」。实时曲线可对比原始和处理后的动作。Windows 支持配置 14 个身体关节点。头显物体追踪模式可发送最多 3 个独立物体。自动发现和姿态转发使用没有身份认证的本地子网 UDP，请在可信局域网使用。
 
 ### 目录
 

@@ -228,17 +228,18 @@ void Store::saveConnection(const pico::ConnectionSettings& config) const {
 }
 
 pico::FilterSettings Store::filters() const {
-    pico::FilterSettings value;
-    pico::loadFilterSettings(root / L"filters.txt", value);
+    auto value = pico::everyday;
+    pico::readFilters(root, value);
     return value;
 }
 
 void Store::saveFilters(const pico::FilterSettings& f) const {
-    atomicWrite(root / L"filters.txt", "1 " + std::to_string(static_cast<unsigned>(f.position)) + " " +
+    atomicWrite(root / pico::filterSettingsFile, "2 " + std::to_string(static_cast<unsigned>(f.position)) + " " +
         std::to_string(static_cast<unsigned>(f.rotation)) + " " + std::to_string(static_cast<unsigned>(f.resample)) +
         " " + decimal(f.positionHz) + " " + decimal(f.rotationHz) + " " + decimal(f.positionBeta) +
         " " + decimal(f.rotationBeta) + " " + std::to_string(f.window) + " " +
-        std::to_string(f.bufferMs) + " " + std::to_string(f.predictionMs) + (f.rejectSpikes ? " 1\n" : " 0\n"));
+        std::to_string(f.bufferMs) + " " + std::to_string(f.predictionMs) + (f.rejectSpikes ? " 1 " : " 0 ") +
+        std::to_string(f.stability) + " " + std::to_string(f.footLock) + " " + std::to_string(f.outputHz) + "\n");
 }
 
 Status Store::status() const {
@@ -247,12 +248,22 @@ Status Store::status() const {
     GetSystemTimeAsFileTime(&now);
     constexpr uint64_t maxAge = 3 * 10'000'000ULL;
     if (entries.size() < 6 || ticks(time) + maxAge < ticks(now)) return {};
-    return {entries[0], number<unsigned>(entries[1]) & pico::roleMask, number<int>(entries[2]),
+    Status result{entries[0], number<unsigned>(entries[1]) & pico::roleMask, number<int>(entries[2]),
         number(entries[3], -1), number<int>(entries[4]),
         entries.size() > 6 ? number<int>(entries[6]) : 0, entries.size() > 7 ? number<int>(entries[7]) : 0,
         entries.size() > 8 && entries[8] == "filter-v1", entries.size() > 9 && entries[9] == "lan-v1",
         entries.size() <= 10 ? Status::Discovery::Unknown :
             entries[10] == "discovery-ready" ? Status::Discovery::Ready : Status::Discovery::Unavailable};
+    if (entries.size() < 13 || entries[11] != "motion-v2") return result;
+    auto& m = result.motion;
+    std::istringstream details(entries[12]);
+    if (!(details >> m.rate >> m.delay >> m.jitterTenths >> m.timed >> m.locks
+                  >> m.sources[0] >> m.sources[1] >> m.sources[2] >> m.sources[3])) {
+        m = {};
+        return result;
+    }
+    details >> m.publisher >> m.stride;
+    return result;
 }
 
 std::string Store::language() const {

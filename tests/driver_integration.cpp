@@ -8,11 +8,14 @@
 #include "../src/discovery.hpp"
 #include "../src/discovery_win.hpp"
 #include "../src/protocol.hpp"
+#include "../src/pose_filter.hpp"
+#include "../src/trace_win.hpp"
 
 #include <cassert>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -21,6 +24,17 @@ using namespace vr;
 struct Runtime final : IVRDriverContext, IVRProperties, IVRServerDriverHost, IVRDriverLog {
     std::vector<std::string> serials;
     std::vector<DriverPose_t> poses;
+    std::mutex lock;
+    unsigned validUpdates = 0;
+
+    DriverPose_t pose(size_t slot) {
+        std::scoped_lock guard(lock);
+        return poses.at(slot);
+    }
+    unsigned count() {
+        std::scoped_lock guard(lock);
+        return validUpdates;
+    }
 
     void* GetGenericInterface(const char* name, EVRInitError* error) override {
         if (error) *error = VRInitError_None;
@@ -58,13 +72,16 @@ struct Runtime final : IVRDriverContext, IVRProperties, IVRServerDriverHost, IVR
     bool TrackedDeviceAdded(const char* serial, ETrackedDeviceClass deviceClass,
                             ITrackedDeviceServerDriver* device) override {
         assert(deviceClass == TrackedDeviceClass_GenericTracker);
+        std::scoped_lock guard(lock);
         poses.emplace_back();
         serials.emplace_back(serial);
         assert(device->Activate(uint32_t(poses.size())) == VRInitError_None);
         return true;
     }
     void TrackedDevicePoseUpdated(uint32_t index, const DriverPose_t& pose, uint32_t size) override {
+        std::scoped_lock guard(lock);
         assert(index && index <= poses.size() && size == sizeof(pose));
+        if (pose.poseIsValid && index == 1) ++validUpdates;
         poses[index - 1] = pose;
     }
     void GetRawTrackedDevicePoses(float, TrackedDevicePose_t* result, uint32_t count) override {
@@ -166,6 +183,9 @@ int wmain(int argc, wchar_t** argv) {
                     peakOutput = std::max(peakOutput, output);
                 }
             }
+            // Release the old snapshot before waiting. A Windows ifstream
+            // without delete sharing would block the worker's atomic replace.
+            status.close();
             Sleep(8);
         }
         std::cout << "Live headset: peak input=" << peakInput << "/s, peak pose output=" << peakOutput
@@ -230,6 +250,9 @@ int wmain(int argc, wchar_t** argv) {
             Sleep(2);
             driver->RunFrame();
         }
+        Sleep(18);
+        driver->RunFrame();
+        Sleep(12);
     };
     frames(30, false);
     assert(runtime.serials.empty());
@@ -249,8 +272,14 @@ int wmain(int argc, wchar_t** argv) {
     assert(response.signature == (lan ? pico::lanAckMagic : pico::ackMagic) && response.streamId == packet.streamId);
     assert(response.sequence > 30 && response.sequence <= packet.sequence && !response.reserved);
     assert(response.tag == pico::tag(response, key));
+    if (lan) {
+        pico::Ack offer{};
+        assert(recv(socketHandle, reinterpret_cast<char*>(&offer), sizeof(offer), 0) == sizeof(offer));
+        assert(offer.sequence == response.sequence && offer.reserved == pico::clockCapability);
+        assert(offer.tag == pico::tag(offer, key));
+    }
     assert(runtime.serials.size() == 3 && runtime.serials[0] == "PICO-STL-waist");
-    assert(runtime.poses[0].poseIsValid && std::abs(runtime.poses[0].vecPosition[0] - 1) < 1e-5);
+    assert(runtime.pose(0).poseIsValid && std::abs(runtime.pose(0).vecPosition[0] - 1) < 1e-5);
 
     if (lan) {
         const auto other = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -265,25 +294,90 @@ int wmain(int argc, wchar_t** argv) {
                 reinterpret_cast<const sockaddr*>(&endpoint), sizeof(endpoint)) == sizeof(competing));
             Sleep(5);
             driver->RunFrame();
-            assert(runtime.poses[0].poseIsValid && std::abs(runtime.poses[0].vecPosition[0] - 1) < 1e-5);
+            assert(runtime.pose(0).poseIsValid && std::abs(runtime.pose(0).vecPosition[0] - 1) < 1e-5);
         }
         closesocket(other);
     }
 
     if (argc > 3) {
         std::ofstream(settings / L"filters.txt") << "1 1 0 0 1 12 0 0 3 28 8 0\n";
-        Sleep(280);
-        frames(2, true);
+        const auto pumpConfig = [&] {
+            const auto until = GetTickCount64() + 265;
+            do { frames(2, true); } while (GetTickCount64() < until);
+        };
+        pumpConfig();
         packet.joints[0].p.x = .03f;
         frames(1, true);
-        const auto eased = runtime.poses[0].vecPosition[0];
+        const auto eased = runtime.pose(0).vecPosition[0];
         assert(eased > 1.0 && eased < 1.03);
         std::ofstream(settings / L"filters.txt") << "1 0 0 0 1 12 0 0 3 28 8 0\n";
-        Sleep(280);
-        frames(1, true);
-        assert(std::abs(runtime.poses[0].vecPosition[0] - 1.03) < 1e-5);
+        pumpConfig();
+        assert(std::abs(runtime.pose(0).vecPosition[0] - 1.03) < 1e-5);
     }
 
+    if (lan) {
+        // Timed packets with clock rollover, then legacy packets.
+        std::ofstream(settings / pico::filterSettingsFile) << "2 10 10 4 10 12 3 0.7 3 28 16 1 55 100 180\n";
+        packet.joints[0].p.x = 0;
+        for (int i = 0; i < 64; ++i) {
+            packet.sampleMicros = 0xfffe0000u + i * 14000u;
+            ++packet.sequence;
+            packet.tag = pico::tag(packet, key);
+            assert(sendto(socketHandle, reinterpret_cast<const char*>(&packet), sizeof(packet), 0,
+                          reinterpret_cast<const sockaddr*>(&endpoint), sizeof(endpoint)) == sizeof(packet));
+            Sleep(14);
+            driver->RunFrame();
+        }
+        const unsigned start = runtime.count();
+        Sleep(180);
+        const unsigned independent = runtime.count() - start;
+        std::cout << "180 Hz worker during 180 ms without RunFrame: " << independent << " valid ticks\n";
+        assert(independent >= 15 && independent <= 44);
+        std::ifstream status(settings / L"status.txt");
+        std::string line;
+        while (std::getline(status,line) && line != "motion-v2") {}
+        int rate = 0, delay = 0, jitter = 0, timed = 0, locks = 0;
+        assert(status >> rate >> delay >> jitter >> timed >> locks);
+        assert(rate == 180 && timed == 1 && locks == 3 && delay >= 0 && delay <= 28);
+        unsigned sample = 0, blended = 0, predicted = 0, held = 0, pid = 0;
+        assert(status >> sample >> blended >> predicted >> held >> pid);
+        status.close();
+        assert(pid == GetCurrentProcessId() && blended + held + sample > 0);
+        pico::TraceLink trace;
+        assert(trace.open(pid));
+        pico::MotionTrace snapshot;
+        assert(trace.read(snapshot) && snapshot.count > 8);
+        const auto& last = snapshot[snapshot.count-1];
+        assert(last.valid == 7 && std::abs(last.points[1].output.x - 1.f) < .0001f);
+        packet.sampleMicros = 0;
+        if (mode == L"--lan") {
+            const auto settleUntil = GetTickCount64() + 300;
+            do { frames(3, true); } while (GetTickCount64() < settleUntil);
+            const auto before = runtime.pose(1).vecPosition[0];
+            for (int n = 0; n < 12; ++n) {
+                packet.joints[1].p.x += .001f;
+                frames(1, true);
+            }
+            const auto locked = runtime.pose(1).vecPosition[0];
+            std::cout << "After 12 mm of simulated drift, planted movement = " << 1000*(locked-before)
+                      << " mm" << std::endl;
+            assert(std::abs(before - locked) < .001f);
+            assert(trace.read(snapshot));
+            const auto& foot = snapshot[snapshot.count-1].points[1];
+            assert(foot.raw.x - foot.output.x > .009f);
+            // The compare event closes on console exit. Profiles never change.
+            const auto raw = CreateEventW(nullptr, TRUE, TRUE, pico::compareEventName);
+            assert(raw && GetLastError() != ERROR_ALREADY_EXISTS);
+            const auto rawUntil = GetTickCount64() + 300;
+            do { frames(3, true); } while (GetTickCount64() < rawUntil);
+            assert(std::abs(runtime.pose(1).vecPosition[0] - (before + .012)) < .0005);
+            CloseHandle(raw);
+            const auto restoredUntil = GetTickCount64() + 300;
+            do { frames(3, true); } while (GetTickCount64() < restoredUntil);
+            assert(std::abs(runtime.pose(1).vecPosition[0] - before) < .001);
+            std::cout << "Live preview, contact hold and reversible raw comparison passed.\n";
+        }
+    }
     ++packet.spaceEpoch;
     packet.status = pico::Status::ObjectTracking;
     packet.validMask = 0;
@@ -293,17 +387,21 @@ int wmain(int argc, wchar_t** argv) {
     packet.objects[0] = {{0,0.1f,0},{0,0,0,1}};
     packet.objects[1] = {{0,0.2f,0},{0,0,0,1}};
     frames(42, true);
-    assert(runtime.serials.size() == 5 && !runtime.poses[0].deviceIsConnected);
-    assert(runtime.poses[3].poseIsValid && std::abs(runtime.poses[3].vecPosition[1] - 0.1) < 1e-5);
+    assert(runtime.serials.size() == 5 && !runtime.pose(0).deviceIsConnected);
+    assert(runtime.pose(3).poseIsValid && std::abs(runtime.pose(3).vecPosition[1] - 0.1) < 1e-5);
     std::swap(packet.objectIds[0], packet.objectIds[1]);
     std::swap(packet.objects[0], packet.objects[1]);
     frames(5, true);
-    assert(runtime.serials.size() == 5 && std::abs(runtime.poses[3].vecPosition[1] - 0.1) < 1e-5);
+    assert(runtime.serials.size() == 5 && std::abs(runtime.pose(3).vecPosition[1] - 0.1) < 1e-5);
     Sleep(400);
     driver->RunFrame();
-    assert(!runtime.poses[3].deviceIsConnected && !runtime.poses[3].poseIsValid);
+    assert(!runtime.pose(3).deviceIsConnected && !runtime.pose(3).poseIsValid);
     standby.close();
     driver->Cleanup();
+    assert(driver->Init(&runtime) == VRInitError_None);
+    driver->RunFrame();
+    driver->Cleanup();
+    assert(!std::filesystem::exists(settings / L"status.txt"));
     FreeLibrary(library);
     closesocket(socketHandle);
     WSACleanup();

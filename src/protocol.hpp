@@ -32,6 +32,9 @@ inline constexpr uint64_t magic = 0x3230524B544C5350; // PSLTKR02
 inline constexpr uint64_t ackMagic = 0x32304B43414C5350; // PSLACK02
 inline constexpr uint64_t lanMagic = 0x3330524B544C5350; // PSLTKR03
 inline constexpr uint64_t lanAckMagic = 0x33304B43414C5350; // PSLACK03
+// A second LAN acknowledgement advertises support for the optional OpenXR clock.
+// An older PC only sends the ordinary acknowledgement and keeps receiving v3 packets.
+inline constexpr uint32_t clockCapability = 0x314B4C43; // CLK1
 inline constexpr uint32_t maxPhysical = 6;
 inline constexpr size_t objectCount = 3;
 using Key = std::array<uint8_t, 16>;
@@ -73,11 +76,27 @@ struct Packet {
     int32_t bodyMessage; // PICO status message, -1 when unavailable.
     uint64_t objectIds[objectCount];
     Pose objects[objectCount];
-    uint32_t reserved;
+    uint32_t sampleMicros; // Low 32 bits of the OpenXR pose time in us. Zero selects arrival timing.
     uint64_t tag;
 };
 static_assert(sizeof(Packet) == 592);
 static_assert(sizeof(Pose) == 28);
+
+inline bool sameMotion(const Packet& a, const Packet& b) {
+    if (a.status != b.status || a.streamId != b.streamId || a.spaceEpoch != b.spaceEpoch) return false;
+    if (b.status == Status::Tracking) {
+        if (a.validMask != b.validMask || !b.validMask) return false;
+        for (size_t i = 0; i < roleCount; ++i)
+            if ((b.validMask & (1u << i)) && std::memcmp(&a.joints[i], &b.joints[i], sizeof(Pose))) return false;
+        return true;
+    }
+    if (b.status != Status::ObjectTracking || a.objectMask != b.objectMask || !b.objectMask) return false;
+    for (size_t i = 0; i < objectCount; ++i) {
+        if (!(b.objectMask & (1u << i))) continue;
+        if (a.objectIds[i] != b.objectIds[i] || std::memcmp(&a.objects[i], &b.objects[i], sizeof(Pose))) return false;
+    }
+    return true;
+}
 
 struct Ack {
     uint64_t signature;
@@ -172,7 +191,7 @@ inline Quat mix(Quat a, Quat b, float weight) {
 }
 
 inline bool validPacket(const Packet& packet, const Key& key, uint64_t signature = magic) {
-    if (packet.signature != signature || packet.streamId == 0 || packet.reserved != 0 ||
+    if (packet.signature != signature || packet.streamId == 0 || (signature != lanMagic && packet.sampleMicros) ||
         packet.tag != tag(packet, key) || packet.headValid > 1 ||
         (packet.validMask & ~roleMask) || packet.status > Status::ObjectUnavailable ||
         (packet.headValid && !valid(packet.head)) ||

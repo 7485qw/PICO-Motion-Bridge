@@ -36,7 +36,7 @@ private:
     }
 
 public:
-    bool send(pico::Packet& packet) {
+    bool send(pico::Packet& packet, XrTime poseTime) {
         if (!peer_.sin_port || !peer_.sin_addr.s_addr) return false;
         if (socket_ < 0) {
             socket_ = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -60,6 +60,13 @@ public:
         packet.signature = lan_ ? pico::lanMagic : pico::magic;
         packet.streamId = stream_;
         packet.sequence = ++sequence_;
+        // New receivers advertise this extension. Stop using it on a driver
+        // downgrade or reconnect if the advertisement is no longer renewed.
+        packet.sampleMicros = 0;
+        if (lan_ && poseTime > 0 && Clock::now() < clockUntil_) {
+            packet.sampleMicros = static_cast<uint32_t>(poseTime / 1000);
+            if (!packet.sampleMicros) packet.sampleMicros = 1;
+        }
         packet.tag = pico::tag(packet, key_);
         const bool sent = ::send(socket_, &packet, sizeof(packet), MSG_DONTWAIT) == sizeof(packet);
         for (unsigned i = 0; i < 4; ++i) {
@@ -67,8 +74,10 @@ public:
             const auto count = recv(socket_, &ack, sizeof(ack), MSG_DONTWAIT | MSG_TRUNC);
             if (count < 0) break;
             if (count == sizeof(ack) && ack.signature == (lan_ ? pico::lanAckMagic : pico::ackMagic) && ack.streamId == stream_ &&
-                !ack.reserved && sequence_ - ack.sequence < 180 && ack.tag == pico::tag(ack, key_)) {
+                (!ack.reserved || (lan_ && ack.reserved == pico::clockCapability)) &&
+                sequence_ - ack.sequence < 180 && ack.tag == pico::tag(ack, key_)) {
                 receivedAt_ = Clock::now();
+                if (ack.reserved == pico::clockCapability) clockUntil_ = receivedAt_ + 2s;
             }
         }
         return sent;
@@ -92,7 +101,7 @@ private:
     bool lan_;
     uint64_t stream_ = 0;
     uint32_t sequence_ = 0;
-    Clock::time_point receivedAt_{};
+    Clock::time_point receivedAt_{}, clockUntil_{};
 };
 
 struct Capture {

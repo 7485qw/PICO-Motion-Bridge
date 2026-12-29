@@ -7,9 +7,12 @@
 #include "alignment.hpp"
 #include "connection_settings.hpp"
 #include "discovery_win.hpp"
-#include "pose_filter.hpp"
+#include "pose_timing.hpp"
+#include "foot_lock.hpp"
+#include "trace_win.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -17,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -67,7 +71,18 @@ vr::DriverPose_t asDriverPose(const pico::Pose* pose, bool connected) {
 class Tracker final : public vr::ITrackedDeviceServerDriver {
 public:
     Tracker(std::string serial, bool object) : serial_(std::move(serial)), object_(object) {}
-    const std::string& serial() const { return serial_; }
+
+    // Only RunFrame registers devices. Pose submission runs independently.
+    void registerDevice() {
+        registered_.store(vr::VRServerDriverHost()->TrackedDeviceAdded(
+            serial_.c_str(), vr::TrackedDeviceClass_GenericTracker, this));
+        pending_.store(false);
+    }
+    bool request(Clock::time_point now) {
+        if (registered_ || now < retry_ || pending_.exchange(true)) return false;
+        retry_ = now + 5s;
+        return true;
+    }
 
     vr::EVRInitError Activate(uint32_t index) override {
         const auto props = vr::VRProperties()->TrackedDeviceToPropertyContainer(index);
@@ -111,22 +126,26 @@ public:
         std::scoped_lock guard(lock_);
         return pose_;
     }
-    void update(const pico::Pose* pose, bool connected) {
+    bool update(const pico::Pose* pose, bool connected) {
         const auto fresh = asDriverPose(pose, connected);
         uint32_t index;
         {
             std::scoped_lock guard(lock_);
-            if (!connected && !pose_.deviceIsConnected) return;
+            if (!connected && !pose_.deviceIsConnected) return false;
             pose_ = fresh;
             index = index_;
         }
         if (index != vr::k_unTrackedDeviceIndexInvalid) {
             vr::VRServerDriverHost()->TrackedDevicePoseUpdated(index, fresh, sizeof(fresh));
+            return true;
         }
+        return false;
     }
 private:
     std::string serial_;
     bool object_;
+    std::atomic<bool> registered_{false}, pending_{false};
+    Clock::time_point retry_{};
     std::mutex lock_;
     vr::DriverPose_t pose_ = asDriverPose(nullptr, false);
     uint32_t index_ = vr::k_unTrackedDeviceIndexInvalid;
@@ -148,18 +167,58 @@ public:
             std::error_code error;
             std::filesystem::create_directories(root_, error);
         }
-        vr::VRDriverLog()->Log("PICO Steam Link tracking driver initialized");
+        stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        readable_ = WSACreateEvent();
+        timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!timer_) timer_ = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+        if (!stop_ || !timer_ || readable_ == WSA_INVALID_EVENT) {
+            Cleanup();
+            return vr::VRInitError_Driver_Failed;
+        }
+        try {
+            loadSettings();
+            preview_.open(GetCurrentProcessId(), true);
+            preview_.publish(trace_);
+            worker_ = std::thread([this] { work(); });
+        } catch (...) {
+            Cleanup();
+            return vr::VRInitError_Driver_Failed;
+        }
+        vr::VRDriverLog()->Log("PICO Motion Bridge 1.5.0: pose worker started");
         return vr::VRInitError_None;
     }
+
     void Cleanup() override {
+        if (stop_) SetEvent(stop_);
+        if (worker_.joinable()) worker_.join();
         closeReceiver();
         discovery_.close();
+        if (readable_ != WSA_INVALID_EVENT) WSACloseEvent(readable_);
+        if (timer_) CloseHandle(timer_);
+        if (stop_) CloseHandle(stop_);
+        readable_ = WSA_INVALID_EVENT;
+        stop_ = timer_ = nullptr;
         for (auto& device : devices_) device.reset();
         for (auto& object : objects_) object = {};
+        pendingCount_ = 0;
         if (!root_.empty()) {
             std::error_code error;
             std::filesystem::remove(root_ / L"status.txt", error);
         }
+        resetFilters();
+        preview_.close();
+        settings_ = Settings{{0}};
+        filters_ = pico::everyday;
+        root_.clear();
+        alignment_.reset();
+        currentStream_ = 0;
+        retired_.fill(0);
+        packet_ = {};
+        head_ = {};
+        headTime_ = lastPacket_ = lastStats_ = nextAck_ = nextStatus_ = nextConfig_ = nextDiscovery_ = {};
+        nextHead_ = {};
+        wasAligned_ = comparing_ = false;
+        packets_ = outputFrames_ = 0;
         WSACleanup();
         VR_CLEANUP_SERVER_DRIVER_CONTEXT();
     }
@@ -169,62 +228,158 @@ public:
     void LeaveStandby() override {}
 
     void RunFrame() override {
+        // Never wait for network traffic or timer deadlines on SteamVR's thread.
         const auto now = Clock::now();
-        if (now >= nextConfig_) {
-            loadSettings();
-            pico::FilterSettings filter;
-            if (!root_.empty() && pico::loadFilterSettings(root_ / L"filters.txt", filter) &&
-                !(filter == filters_)) {
-                filters_ = filter;
-                resetFilters();
+        const bool pollHead = now >= nextHead_;
+        pico::Pose head{};
+        if (pollHead) {
+            if (!steamLinkHead(head)) head = {};
+            nextHead_ = now + 4ms;
+        }
+        decltype(pending_) requests{};
+        size_t count = 0;
+        {
+            std::scoped_lock guard(hostLock_);
+            if (pollHead) {
+                head_ = head;
+                headTime_ = now;
             }
-            nextConfig_ = now + 250ms;
+            count = pendingCount_;
+            std::copy_n(pending_.begin(), count, requests.begin());
+            pendingCount_ = 0;
         }
-        const auto received = receive(now);
-        if (discovery_.active() && now >= nextDiscovery_) {
-            discovery_.poll();
-            nextDiscovery_ = now + 40ms;
+        // Activation can call back into the driver. Hold no locks across it.
+        for (size_t i = 0; i < count; ++i) requests[i]->registerDevice();
+    }
+
+private:
+    struct Object {
+        uint64_t id = 0;
+        std::unique_ptr<Tracker> device;
+        bool seen = false;
+        pico::Pose raw{};
+        pico::PoseFilter filter;
+    };
+
+    void request(Tracker& tracker, Clock::time_point now) {
+        if (!tracker.request(now)) return;
+        std::scoped_lock guard(hostLock_);
+        pending_[pendingCount_++] = &tracker;
+    }
+
+    bool readHead(Clock::time_point now, pico::Pose& pose) {
+        std::scoped_lock guard(hostLock_);
+        pose = head_;
+        return now - headTime_ <= 350ms && pico::valid(pose);
+    }
+
+    void work() {
+        auto nextOutput = Clock::now();
+        const HANDLE events[] = {stop_, timer_, readable_};
+        while (WaitForSingleObject(stop_, 0) == WAIT_TIMEOUT) {
+            auto now = Clock::now();
+            if (now >= nextConfig_) {
+                loadSettings();
+                const auto compare = OpenEventW(SYNCHRONIZE, FALSE, pico::compareEventName);
+                if (comparing_ != (compare != nullptr)) {
+                    comparing_ = compare != nullptr;
+                    clearPreview();
+                    sources_.fill(0);
+                }
+                if (compare) CloseHandle(compare);
+                pico::FilterSettings value;
+                if (!root_.empty() && pico::readFilters(root_, value) && !(value == filters_)) {
+                    const auto old = filters_;
+                    filters_ = value;
+                    // Delay, output rate, strength and foot-lock edits can
+                    // take effect in place, preserving an existing stance.
+                    if (old.position != value.position || old.rotation != value.rotation ||
+                        old.window != value.window || old.rejectSpikes != value.rejectSpikes) {
+                        resetFilters();
+                        if (now - lastPacket_ <= 120ms) submitPacket();
+                    } else if (!value.footLock) {
+                        body_.unlock();
+                    }
+                }
+                nextConfig_ = now + 200ms;
+            }
+            if (discovery_.active() && now >= nextDiscovery_) {
+                discovery_.poll();
+                nextDiscovery_ = now + 25ms;
+            }
+            if (receiver_ != INVALID_SOCKET) {
+                WSANETWORKEVENTS ready{};
+                WSAEnumNetworkEvents(receiver_, readable_, &ready);
+                receive();
+            }
+            now = Clock::now();
+            if (now >= nextOutput) {
+                const bool active = publish(now);
+                const auto step = active ? pico::poseDuration(1. / filters_.outputHz) : 10ms;
+                nextOutput += step;
+                if (nextOutput <= now) nextOutput = now + step;
+            }
+            // A high resolution one-shot timer keeps the pose clock independent
+            // of RunFrame. Arrival wakes are serviced without shifting the clock.
+            LARGE_INTEGER due{};
+            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(nextOutput - Clock::now()).count();
+            due.QuadPart = -std::max<long long>(1, ns / 100);
+            const bool armed = SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE) != FALSE;
+            const auto result = WaitForMultipleObjects(3, events, FALSE, armed ? 30 : 2);
+            if (result == WAIT_OBJECT_0 || result == WAIT_FAILED) break;
         }
+    }
+
+    bool publish(Clock::time_point now) {
         const bool online = lastPacket_ != Clock::time_point{} && now - lastPacket_ <= 350ms;
         const bool objectMode = packet_.status == pico::Status::ObjectTracking ||
                                 packet_.status == pico::Status::ObjectWaiting ||
                                 packet_.status == pico::Status::ObjectUnavailable;
-        const bool usable = online && packet_.status != pico::Status::Paused &&
-                            packet_.status != pico::Status::ExtensionUnavailable;
-        const bool hmd = usable && steamLinkHead();
+        pico::Pose head{};
+        const bool hmd = online && packet_.status != pico::Status::Paused &&
+                         packet_.status != pico::Status::ExtensionUnavailable && readHead(now, head);
         if (!hmd) alignment_.reset();
-        if (received && hmd && packet_.headValid) alignment_.sample(packet_.head, head_);
         const bool aligned = hmd && alignment_.ready();
         if (!aligned && wasAligned_) resetFilters();
         wasAligned_ = aligned;
+        const auto target = timeline_.target(now, filters_);
+        auto body = body_.render(target, filters_);
         uint32_t tracked = 0;
         for (size_t i = 0; i < devices_.size(); ++i) {
             const uint32_t bit = 1u << i;
             const bool enabled = settings_.roles & bit;
-            const bool present = aligned && !objectMode && (packet_.validMask & bit) &&
-                                 pico::valid(packet_.joints[i]);
-            if (enabled && present && !devices_[i] && now >= retry_[i]) {
-                auto device = std::make_unique<Tracker>("PICO-STL-" + std::string(pico::roles[i].id), false);
-                if (vr::VRServerDriverHost()->TrackedDeviceAdded(device->serial().c_str(),
-                                                               vr::TrackedDeviceClass_GenericTracker,
-                                                               device.get())) {
-                    devices_[i] = std::move(device);
-                } else {
-                    retry_[i] = now + 5s;
-                }
-            }
-            if (!devices_[i]) continue;
+            const bool present = aligned && !objectMode && (body_.active() & bit);
+            auto& device = devices_[i];
             if (enabled && present) {
-                bodyFilters_[i].submit(packet_.joints[i], lastPacket_, filters_);
-                const auto pose = alignment_.transform(bodyFilters_[i].output(now, filters_));
-                devices_[i]->update(&pose, true);
-                tracked |= bit;
-            } else {
-                bodyFilters_[i].reset();
-                devices_[i]->update(nullptr, hmd && enabled && !objectMode);
+                if (!device) device = std::make_unique<Tracker>("PICO-STL-" + std::string(pico::roles[i].id), false);
+                request(*device, now);
+                if (comparing_) {
+                    auto raw = packet_.joints[i];
+                    raw.q = pico::normal(raw.q);
+                    body[i] = {raw, pico::PoseSource::Sample};
+                }
+                const auto pose = alignment_.transform(body[i].pose);
+                if (device->update(&pose, true)) {
+                    tracked |= bit;
+                    recordSource(body[i].source);
+                }
+            } else if (device) {
+                device->update(nullptr, hmd && enabled && !objectMode);
             }
         }
-        const auto objects = updateObjects(online && objectMode, aligned, now);
+        const auto objects = updateObjects(aligned && objectMode, now, target);
+        if (tracked || objects) {
+            ++outputFrames_;
+            previousSequence_ = packet_.sequence;
+        }
+        if (tracked & 7u) {
+            pico::MotionTrace::Frame frame;
+            frame.valid = tracked & 7u;
+            for (int i = 0; i < 3; ++i) {
+                if (frame.valid & (1u << i)) frame.points[i] = {packet_.joints[i].p, body[i].pose.p};
+            }
+            if (trace_.add(frame, now)) preview_.publish(trace_);
+        } else clearPreview();
         if (now >= nextStatus_) {
             const char* status = "waiting";
             if (!settings_.port) status = "config";
@@ -255,29 +410,42 @@ public:
             writeStatus(status, tracked, objects, online, inputHz, outputHz);
             lastStats_ = now;
             packets_ = outputFrames_ = 0;
-            nextStatus_ = now + 500ms;
+            sources_.fill(0);
+            nextStatus_ = now + 400ms;
         }
-        if (tracked || objects) ++outputFrames_;
+        return aligned && (tracked || objects);
     }
 
-private:
-    struct Object {
-        uint64_t id = 0;
-        std::unique_ptr<Tracker> device;
-        Clock::time_point retry{};
-        bool seen = false;
-        pico::PoseFilter filter;
-    };
+    void recordSource(pico::PoseSource source) {
+        if (source == pico::PoseSource::Sample && previousSequence_ == packet_.sequence)
+            source = pico::PoseSource::Held;
+        ++sources_[static_cast<size_t>(source)];
+    }
+
+    void clearPreview() {
+        if (!trace_.count) return;
+        trace_.clear();
+        preview_.publish(trace_);
+    }
 
     void resetFilters() {
-        for (auto& filter : bodyFilters_) filter.reset();
-        for (auto& object : objects_) object.filter.reset();
+        body_.reset();
+        timeline_.reset();
+        clearPreview();
+        sources_.fill(0);
+        for (auto& object : objects_) {
+            object.seen = false;
+            object.filter.reset();
+        }
     }
 
-    unsigned updateObjects(bool active, bool aligned, Clock::time_point now) {
-        unsigned tracked = 0;
-        for (auto& object : objects_) object.seen = false;
-        if (active && aligned) {
+    void submitPacket(bool repeated = false) {
+        const auto at = timeline_.accept(lastPacket_, packet_.sequence, packet_.sampleMicros, repeated);
+        if (filters_.resample == pico::Resample::Smart && timeline_.skipDuplicate()) return;
+        if (packet_.status == pico::Status::Tracking) {
+            body_.submit(packet_, settings_.roles, at, filters_);
+        } else if (packet_.status == pico::Status::ObjectTracking) {
+            for (auto& object : objects_) object.seen = false;
             for (size_t i = 0; i < pico::objectCount; ++i) {
                 if (!(packet_.objectMask & (1u << i))) continue;
                 const auto id = packet_.objectIds[i];
@@ -290,28 +458,33 @@ private:
                 if (!entry) entry = unused;
                 if (!entry) continue;
                 entry->id = id;
-                if (!entry->device && now >= entry->retry) {
-                    char name[40]{};
-                    std::snprintf(name, sizeof(name), "PICO-STL-OBJ-%016llX", (unsigned long long)id);
-                    auto tracker = std::make_unique<Tracker>(name, true);
-                    if (vr::VRServerDriverHost()->TrackedDeviceAdded(name, vr::TrackedDeviceClass_GenericTracker,
-                                                                   tracker.get())) {
-                        entry->device = std::move(tracker);
-                    } else {
-                        entry->retry = now + 5s;
-                    }
-                }
-                if (!entry->device) continue;
                 entry->seen = true;
-                entry->filter.submit(packet_.objects[i], lastPacket_, filters_);
-                const auto pose = alignment_.transform(entry->filter.output(now, filters_));
-                entry->device->update(&pose, true);
-                ++tracked;
+                entry->raw = packet_.objects[i];
+                entry->raw.q = pico::normal(entry->raw.q);
+                entry->filter.submit(packet_.objects[i], at, filters_);
             }
+            for (auto& object : objects_) if (!object.seen) object.filter.reset();
         }
+    }
+
+    unsigned updateObjects(bool active, Clock::time_point now, Clock::time_point target) {
+        unsigned tracked = 0;
         for (auto& object : objects_) {
-            if (object.device && !object.seen) {
-                object.filter.reset();
+            if (active && object.seen && object.filter.ready()) {
+                if (!object.device) {
+                    char name[40]{};
+                    std::snprintf(name, sizeof(name), "PICO-STL-OBJ-%016llX", (unsigned long long)object.id);
+                    object.device = std::make_unique<Tracker>(name, true);
+                }
+                request(*object.device, now);
+                auto sample = object.filter.render(target, filters_);
+                if (comparing_) sample = {object.raw, pico::PoseSource::Sample};
+                const auto pose = alignment_.transform(sample.pose);
+                if (object.device->update(&pose, true)) {
+                    ++tracked;
+                    recordSource(sample.source);
+                }
+            } else if (object.device) {
                 object.device->update(nullptr, false);
             }
         }
@@ -344,19 +517,21 @@ private:
             resetFilters();
         }
         settings_ = value;
-        if (receiver_ == INVALID_SOCKET) receiver_ = pico::listenUdp(static_cast<uint16_t>(value.port));
-        if (settings_.lan && receiver_ != INVALID_SOCKET) \
+        if (receiver_ == INVALID_SOCKET) {
+            receiver_ = pico::listenUdp(static_cast<uint16_t>(value.port));
+            if (receiver_ != INVALID_SOCKET && WSAEventSelect(receiver_, readable_, FD_READ) != 0) closeReceiver();
+        }
+        if (settings_.lan && receiver_ != INVALID_SOCKET)
             discovery_.open(static_cast<uint16_t>(value.port), pico::discovery::Availability::DriverReady);
     }
 
     void closeReceiver() {
         if (receiver_ != INVALID_SOCKET) closesocket(receiver_);
         receiver_ = INVALID_SOCKET;
+        if (readable_ != WSA_INVALID_EVENT) WSAResetEvent(readable_);
     }
 
-    bool receive(Clock::time_point now) {
-        if (receiver_ == INVALID_SOCKET) return false;
-        bool fresh = false;
+    void receive() {
         for (unsigned attempt = 0; attempt < 48; ++attempt) {
             pico::Packet incoming{};
             sockaddr_in peer{};
@@ -369,6 +544,7 @@ private:
             }
             if (count != sizeof(incoming) ||
                 !pico::validPacket(incoming, settings_.key, settings_.lan ? pico::lanMagic : pico::magic)) continue;
+            const auto now = Clock::now();
             if (incoming.streamId == currentStream_) {
                 const uint32_t delta = incoming.sequence - packet_.sequence;
                 if (!delta || delta >= 0x80000000u) continue;
@@ -393,9 +569,13 @@ private:
                 if (packet_.spaceEpoch != incoming.spaceEpoch || now - lastPacket_ > 350ms) alignment_.reset();
                 resetFilters();
             }
+            const bool repeated = filters_.resample == pico::Resample::Smart &&
+                                  pico::sameMotion(packet_, incoming);
             packet_ = incoming;
-            fresh = true;
             lastPacket_ = now;
+            pico::Pose head{};
+            if (packet_.headValid && readHead(now, head)) alignment_.sample(packet_.head, head);
+            submitPacket(repeated);
             ++packets_;
             if (now >= nextAck_) {
                 pico::Ack ack{settings_.lan ? pico::lanAckMagic : pico::ackMagic,
@@ -403,13 +583,18 @@ private:
                 ack.tag = pico::tag(ack, settings_.key);
                 sendto(receiver_, reinterpret_cast<const char*>(&ack), sizeof(ack), 0,
                        reinterpret_cast<const sockaddr*>(&peer), peerSize);
+                if (settings_.lan) {
+                    ack.reserved = pico::clockCapability;
+                    ack.tag = pico::tag(ack, settings_.key);
+                    sendto(receiver_, reinterpret_cast<const char*>(&ack), sizeof(ack), 0,
+                           reinterpret_cast<const sockaddr*>(&peer), peerSize);
+                }
                 nextAck_ = now + 250ms;
             }
         }
-        return fresh;
     }
 
-    bool steamLinkHead() {
+    bool steamLinkHead(pico::Pose& head) {
         constexpr auto hmdIndex = vr::k_unTrackedDeviceIndex_Hmd;
         const auto props = vr::VRProperties()->TrackedDeviceToPropertyContainer(hmdIndex);
         const auto name = vr::VRProperties()->GetStringProperty(props, vr::Prop_ActualTrackingSystemName_String);
@@ -418,8 +603,8 @@ private:
         vr::TrackedDevicePose_t pose{};
         vr::VRServerDriverHost()->GetRawTrackedDevicePoses(0, &pose, 1);
         if (!pose.bDeviceIsConnected || !pose.bPoseIsValid) return false;
-        head_ = fromMatrix(pose.mDeviceToAbsoluteTracking);
-        return pico::valid(head_);
+        head = fromMatrix(pose.mDeviceToAbsoluteTracking);
+        return pico::valid(head);
     }
 
     void writeStatus(const char* name, uint32_t tracked, unsigned objects, bool online,
@@ -434,13 +619,18 @@ private:
                << physical << '\n' << objects << '\n' << (online ? packet_.bodyMessage : -1) << '\n'
                << inputHz << '\n' << outputHz << "\nfilter-v1\nlan-v1\n"
                << (!discovery_.active() ? "discovery-unavailable\n" : "discovery-ready\n");
+        status << "motion-v2\n" << filters_.outputHz << ' ' << (comparing_ ? 0 : std::lround(timeline_.delay() * 1000))
+               << ' ' << std::lround(timeline_.jitter() * 10000) << ' ' << timeline_.timestamped()
+               << ' ' << (tracked && !comparing_ ? body_.locks() : 0);
+        for (const auto count : sources_) status << ' ' << count;
+        status << ' ' << GetCurrentProcessId() << ' ' << timeline_.stride() << '\n';
         status.close();
         if (status) MoveFileExW(pending.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING);
     }
 
     std::filesystem::path root_;
     Settings settings_{{0}};
-    pico::FilterSettings filters_;
+    pico::FilterSettings filters_ = pico::everyday;
     SOCKET receiver_ = INVALID_SOCKET;
     pico::discovery::Responder discovery_;
     Clock::time_point nextConfig_{}, nextStatus_{}, lastPacket_{}, nextAck_{};
@@ -448,9 +638,21 @@ private:
     Clock::time_point lastStats_{};
     unsigned packets_ = 0, outputFrames_ = 0;
     bool wasAligned_ = false;
-    std::array<Clock::time_point, pico::roleCount> retry_{};
+    bool comparing_ = false;
+    HANDLE stop_ = nullptr, timer_ = nullptr;
+    WSAEVENT readable_ = WSA_INVALID_EVENT;
+    std::thread worker_;
+    std::mutex hostLock_;
+    std::array<Tracker*, pico::roleCount + 12> pending_{};
+    size_t pendingCount_ = 0;
+    Clock::time_point headTime_{}, nextHead_{};
+    uint32_t previousSequence_ = 0;
+    std::array<unsigned, 4> sources_{};
     std::array<std::unique_ptr<Tracker>, pico::roleCount> devices_{};
-    std::array<pico::PoseFilter, pico::roleCount> bodyFilters_{};
+    pico::BodyMotion body_;
+    pico::PoseTimeline timeline_;
+    pico::MotionTrace trace_;
+    pico::TraceLink preview_;
     std::array<Object, 12> objects_{};
     std::array<uint64_t, 8> retired_{};
     size_t retiredIndex_ = 0;
